@@ -79,6 +79,9 @@ def parser():
             p.add_argument("--status")
             for key in ("verified", "gate", "next"):
                 p.add_argument("--" + key, action="append", default=[])
+            group = p.add_mutually_exclusive_group()
+            group.add_argument("--replace-gates", action="store_true")
+            group.add_argument("--clear-gates", action="store_true")
             p.add_argument("--if-match")
             p.add_argument("--dry-run", action="store_true")
         if name == "verify":
@@ -147,8 +150,13 @@ def run(args):
         return int(bool(errors))
     elif cmd == "doctor":
         checks = adapters.doctor(reg, args.agent)
-        output(checks if args.json else "".join(f"{'OK' if ok else 'FAIL'}  {k}\n" for k, ok in checks.items()))
-        return int(not all(checks.values()))
+        if args.json:
+            output(checks)
+        else:
+            for name, value in checks.items():
+                label = value.upper() if isinstance(value, str) else "OK" if value else "FAIL"
+                print(f"{label}  {name}")
+        return int(not all(v is True or v in ("hook-verified", "configured") for v in checks.values()))
     elif cmd == "status":
         return display_status(reg, args)
     elif cmd == "sync":
@@ -170,7 +178,8 @@ def run(args):
                         "Choose either JSON or checkpoint flags.")
             else:
                 payload = dict(status=args.status, verified=args.verified, gates=args.gate, next=args.next)
-            output(core.checkpoint(reg, workspace, payload, revision, args.if_match, args.dry_run))
+            output(core.checkpoint(reg, workspace, payload, revision, args.if_match, args.dry_run,
+                                   replace_gates=args.replace_gates, clear_gates=args.clear_gates))
         else:
             text = core.context(reg, workspace, revision, cmd == "resume", getattr(args, "full", False))
             if cmd == "resume":
@@ -200,3 +209,7 @@ def main(argv=None):
         else:
             print("Error: " + message, file=sys.stderr)
         return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

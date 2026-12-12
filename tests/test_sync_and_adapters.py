@@ -1,10 +1,11 @@
 import json
 import os
 import shutil
+import subprocess
 from unittest import mock
 
 from test_core_and_registry import Sandbox, core, sync
-from shared_brain import adapters
+from shared_brain import adapters, cli
 
 
 class SyncTests(Sandbox):
@@ -130,11 +131,70 @@ class AdapterTests(Sandbox):
             self.assertEqual(adapters.envelope(name, "test", True), {"context": "test"})
 
     def test_snippets_and_health(self):
+        def snapshot():
+            return {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                    for p in self.base.rglob("*")}
+
+        before = snapshot()
         for agent in core.AGENTS:
             self.assertIn("brain context", str(adapters.snippet(agent)))
-            self.assertTrue(adapters.doctor(self.reg, agent)["adapter " + agent])
+            expected = "configured" if agent in ("cursor", "generic") else "hook-verified"
+            self.assertEqual(adapters.doctor(self.reg, agent)["adapter " + agent], expected)
+        self.assertEqual(snapshot(), before)
         self.reg.adapters = dict(cursor=True, cursor_path="../missing")
-        self.assertFalse(adapters.doctor(self.reg)["adapter cursor"])
+        self.assertEqual(adapters.doctor(self.reg)["adapter cursor"], "failed")
+
+    def test_first_accessible_workspace(self):
+        self.reg.workspaces.insert(0, core.Workspace("Example", self.base / "missing", "write"))
+        checks = adapters.doctor(self.reg, "codex")
+        self.assertIs(checks["workspace 1 (Example, write)"], False)
+        self.assertEqual(checks["adapter codex"], "hook-verified")
+        self.reg.workspaces.pop()
+        with mock.patch.object(subprocess, "run") as run:
+            self.assertEqual(adapters.doctor(self.reg, "claude")["adapter claude"], "configured")
+            self.reg.workspaces.clear()
+            self.assertEqual(adapters.doctor(self.reg, "antigravity")["adapter antigravity"], "configured")
+            run.assert_not_called()
+
+    def test_failed_hook_contracts(self):
+        def reply(data, code=0):
+            return subprocess.CompletedProcess([], code, json.dumps(data).encode())
+
+        valid = adapters.envelope("claude", "Context")
+        first = adapters.envelope("antigravity", "Context")
+        for result in (subprocess.TimeoutExpired("brain", 5), OSError(), reply(valid, 1),
+                       subprocess.CompletedProcess([], 0, b"{"), reply([]), reply({}),
+                       reply({"hookSpecificOutput": {"hookEventName": "Other", "additionalContext": "Text"}}),
+                       reply(adapters.envelope("claude", "")), reply(adapters.envelope("claude", 1))):
+            with self.subTest(result=result), mock.patch.object(subprocess, "run", side_effect=[result]):
+                self.assertEqual(adapters.doctor(self.reg, "codex")["adapter codex"], "failed")
+        for responses in ([reply({"injectSteps": []})], [reply({"injectSteps": first["injectSteps"] * 2})],
+                          [reply({"injectSteps": [{"systemMessage": {"systemMessage": "No warning"}}]})],
+                          [reply(first), reply({"injectSteps": [], "extra": True})], [reply(first), reply(first)]):
+            with self.subTest(responses=responses), mock.patch.object(subprocess, "run", side_effect=responses):
+                self.assertEqual(adapters.doctor(self.reg, "antigravity")["adapter antigravity"], "failed")
+
+    def test_broken_hook_fails_doctor_cli(self):
+        args = cli.parser().parse_args(["--root", str(self.root), "doctor", "--agent", "claude", "--json"])
+        result = subprocess.CompletedProcess([], 0, b'{"hookSpecificOutput": {}}')
+        with mock.patch.object(subprocess, "run", return_value=result), mock.patch.object(cli, "output") as output:
+            self.assertEqual(cli.run(args), 1)
+            self.assertEqual(output.call_args.args[0]["adapter claude"], "failed")
+
+    def test_hook_invocations_without_launcher(self):
+        replies = [adapters.envelope("antigravity", "Context"), {"injectSteps": []}]
+        results = [subprocess.CompletedProcess([], 0, json.dumps(data).encode()) for data in replies]
+        with mock.patch.object(adapters, "__file__", str(self.base / "package/adapters.py")), \
+             mock.patch.object(subprocess, "run", side_effect=results) as run:
+            self.assertEqual(adapters.doctor(self.reg, "antigravity")["adapter antigravity"], "hook-verified")
+        self.assertEqual(run.call_count, 2)
+        expected = ["-I", "-B", "-X", "utf8", "-m", "shared_brain.cli", "--root", str(self.root),
+                    "context", "--agent", "antigravity", "--stdin"]
+        for call, number in zip(run.call_args_list, (0, 2)):
+            self.assertEqual(call.args[0][1:], expected)
+            self.assertEqual(call.kwargs["timeout"], 5)
+            payload = dict(cwd=str(self.work.resolve()), invocationNum=number)
+            self.assertEqual(json.loads(call.kwargs["input"]), payload)
 
     def test_clipboard_arguments_only(self):
         with mock.patch.object(shutil, "which", return_value=True), \

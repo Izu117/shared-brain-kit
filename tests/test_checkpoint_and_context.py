@@ -1,6 +1,8 @@
 import os
+import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from test_core_and_registry import Sandbox, core
@@ -44,6 +46,56 @@ class SnapshotTests(Sandbox):
             self.publish(if_match=token)
         self.assertEqual(self.file.read_bytes(), after)
 
+    def test_if_match_format_and_conflicts(self):
+        before = self.file.read_bytes()
+        token = core.digest(before)
+        for invalid in ("", token[:1], token[:11], "z" * 12, token + "0"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(core.BrainError, "Invalid --if-match"):
+                self.publish(if_match=invalid)
+        for length in (12, 64):
+            self.publish(if_match=token[:length].upper(), dry_run=True)
+            wrong = ("0" if token[0] != "0" else "1") + token[1:length]
+            with self.assertRaisesRegex(core.BrainError, "Checkpoint conflict"):
+                self.publish(if_match=wrong)
+        self.assertEqual(self.file.read_bytes(), before)
+        self.publish(if_match=token)
+
+    def test_preserve_gates_and_heading_like_items(self):
+        gates = ["Next: review", "Status: on hold", "Wait for approval"]
+        core.checkpoint(self.reg, self.w, dict(status="Ready", gates=gates), self.rev)
+        before = self.file.read_bytes()
+        _, fields = core.parse(before.decode(), "Example")
+        self.assertEqual(fields["gates"].splitlines(), ["- " + gate for gate in gates])
+        for items in ([], gates[:-1], gates[1:], [*gates[:-1], "Approved"]):
+            for dry_run in (False, True):
+                with self.subTest(items=items, dry_run=dry_run), \
+                     self.assertRaisesRegex(core.BrainError, "Existing gates cannot be dropped"):
+                    core.checkpoint(self.reg, self.w, dict(status="New", gates=items), self.rev, dry_run=dry_run)
+        self.assertEqual(self.file.read_bytes(), before)
+        payload = dict(status="New", gates=["Sign off", *reversed(gates)])
+        with mock.patch.object(core, "read", wraps=core.read) as read:
+            core.checkpoint(self.reg, self.w, payload, self.rev, if_match=core.digest(before), dry_run=True)
+            read.assert_called_once_with(self.file)
+        core.checkpoint(self.reg, self.w, payload, self.rev)
+        self.assertIn(b"- Sign off", self.file.read_bytes())
+
+    def test_normalize_existing_gates(self):
+        self.file.write_bytes("## Gates\n  *  Cafe\u0301  \n- Review\n## Next\n- Done\n".encode())
+        payload = dict(status="New", gates=["Caf\u00e9", " Review "])
+        core.checkpoint(self.reg, self.w, payload, self.rev)
+        self.assertIn("- Caf\u00e9\n- Review\n", self.file.read_bytes().decode())
+
+    def test_explicit_gate_overrides(self):
+        self.publish()
+        with self.assertRaisesRegex(core.BrainError, "Choose either --replace-gates or --clear-gates"):
+            self.publish(replace_gates=True, clear_gates=True)
+        with self.assertRaisesRegex(core.BrainError, "Cannot combine --clear-gates with gate entries"):
+            self.publish(clear_gates=True)
+        for options in (dict(replace_gates=True), dict(clear_gates=True)):
+            self.publish()
+            core.checkpoint(self.reg, self.w, dict(status="Done"), self.rev, **options)
+            self.assertEqual(core.parse(self.file.read_bytes().decode(), "Example")[1]["gates"], "")
+
     def test_live_and_stale_lock(self):
         lock = self.file.parent / ".Example.lock"
         lock.touch()
@@ -53,6 +105,33 @@ class SnapshotTests(Sandbox):
         with self.assertRaisesRegex(core.BrainError, "stale"):
             self.publish()
         self.assertTrue(lock.exists())
+
+    def test_concurrent_checkpoints(self):
+        writing, release = threading.Event(), threading.Event()
+        atomic = core.atomic
+
+        def pause_write(path, data):
+            writing.set()
+            self.assertTrue(release.wait(5))
+            atomic(path, data)
+
+        with mock.patch.object(core, "atomic", pause_write), ThreadPoolExecutor(2) as pool:
+            winner = pool.submit(self.publish)
+            try:
+                self.assertTrue(writing.wait(5))
+                loser = pool.submit(core.checkpoint, self.reg, self.w, dict(status="Other"), self.rev)
+                with self.assertRaisesRegex(core.BrainError, "Another writer holds the lock"):
+                    loser.result(timeout=5)
+            finally:
+                release.set()
+            self.assertEqual(winner.result(timeout=5)["sha256"], core.digest(self.file.read_bytes()))
+        self.assertEqual(list(self.file.parent.iterdir()), [self.file])
+        self.assertEqual(self.reg.verify(), [])
+
+    def test_lock_disappears_during_contention(self):
+        with mock.patch.object(os, "open", side_effect=FileExistsError), \
+             self.assertRaisesRegex(core.BrainError, "Another writer holds the lock"):
+            self.publish()
 
     def test_atomic_failure_preserves_original(self):
         before = self.file.read_bytes()

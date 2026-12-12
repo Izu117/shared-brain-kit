@@ -128,7 +128,10 @@ def exclusive(path):
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
-        age = time.time() - path.lstat().st_mtime
+        try:
+            age = time.time() - path.lstat().st_mtime
+        except FileNotFoundError:
+            raise BrainError("Another writer holds the lock.") from None
         if age > 600:
             raise BrainError("Possibly stale lock. Check for a writer before manual removal.")
         raise BrainError("Another writer holds the lock.")
@@ -399,11 +402,15 @@ def parse(text, project):
         text = body
     fields = {k: [] for k in SECTIONS}
     section = "status"
+    markdown_gates = False
     for line in text.splitlines():
-        match = HEADING.fullmatch(line.strip())
+        stripped = line.strip()
+        # Inside a Markdown gate list, only another heading can end the section.
+        match = HEADING.fullmatch(stripped) if not markdown_gates or stripped.startswith("#") else None
         if match:
             label, line = match.groups()
             section = next(k for k in SECTIONS if k.rstrip("s") in label.lower())
+            markdown_gates = section == "gates" and stripped.startswith("#")
             if not line:
                 continue
         elif line == "# " + project:
@@ -424,17 +431,23 @@ def normalize(payload, privacy):
             require(isinstance(item, str) and item.strip() and len(item.splitlines()) == 1
                     and not any(unicodedata.category(c) == "Cc" for c in item),
                     "Use nonempty, single-line checkpoint entries.")
-            item = unicodedata.normalize("NFC", item)
+            item = unicodedata.normalize("NFC", item.strip() if key == "gates" else item)
             privacy.check(item)
             result[key].append(item)
     return result
 
 
-def checkpoint(reg, workspace, payload, revision, if_match=None, dry_run=False):
+def checkpoint(reg, workspace, payload, revision, if_match=None, dry_run=False,
+               replace_gates=False, clear_gates=False):
     key = workspace.project
     p = reg.projects[key]
     require(p["state"] == "active", "Archived projects reject checkpoints.")
+    require(not (replace_gates and clear_gates), "Choose either --replace-gates or --clear-gates.")
     entries = normalize(payload, reg.privacy)
+    require(not (clear_gates and entries["gates"]), "Cannot combine --clear-gates with gate entries.")
+    if if_match is not None:
+        require(isinstance(if_match, str) and re.fullmatch(r"[0-9a-fA-F]{12,64}", if_match),
+                "Invalid --if-match token; expected 12 to 64 hex characters.")
     relative = f"handoffs/{key}.md"
     path = below(reg.root, relative)
     header = dict(schema=1, project=key, updated=datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -449,9 +462,16 @@ def checkpoint(reg, workspace, payload, revision, if_match=None, dry_run=False):
     data = text.encode()
     validate_size(data, reg.budgets)
     with exclusive(below(reg.root, f"handoffs/.{key}.lock")):
+        current = read(path) if path.exists() else None
         if if_match is not None:
-            require(re.fullmatch("[0-9a-fA-F]{1,64}", if_match) and path.exists()
-                    and digest(read(path)).startswith(if_match.lower()), "Checkpoint conflict.")
+            require(current is not None and digest(current).startswith(if_match.lower()), "Checkpoint conflict.")
+        if current is not None and not (replace_gates or clear_gates):
+            _, fields = parse(current.decode(), key)
+            existing = {re.sub(r"^[-*] ", "", line.lstrip()).strip()
+                        for line in fields["gates"].splitlines()}
+            existing.discard("")
+            require(existing <= set(entries["gates"]),
+                    "Existing gates cannot be dropped or modified without --replace-gates or --clear-gates.")
         if not dry_run:
             atomic(path, data)
     return dict(path=relative, sha256=digest(data), bytes=len(data), lines=len(lines),

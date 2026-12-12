@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from test_core_and_registry import KIT, Sandbox, core
+from shared_brain import __version__
 
 COMMAND = [sys.executable, "-I", "-B", "-X", "utf8", str(KIT / "brain.py")]
 
@@ -62,6 +63,51 @@ class PortableTests(Sandbox):
         self.assertEqual(json.loads(self.command("context", "--agent", "antigravity", "--stdin",
                                                  data=b'{"invocationNum": 2}')), {"injectSteps": []})
 
+    def test_checkpoint_gate_flags(self):
+        cmd = ("checkpoint", "--project", "Example", "--json")
+        flags = (*cmd, "--status", "Ready")
+        self.command(*flags, "--gate", "Review", "--gate", "Approve")
+        before = self.file.read_bytes()
+        for args in ((), ("--gate", "Review"), ("--gate", "Approve", "--dry-run")):
+            error = json.loads(self.command(*flags, *args, code=1))
+            self.assertIn("Existing gates cannot be dropped", error["error"])
+        self.command(*flags, "--clear-gates", "--replace-gates", code=2)
+        error = json.loads(self.command(*flags, "--clear-gates", "--gate", "Review", code=1))
+        self.assertEqual(error["error"], "Cannot combine --clear-gates with gate entries.")
+        payload = b'{"status":"Ready","gates":["Review"]}'
+        self.assertEqual(json.loads(self.command(*cmd, "--clear-gates", "--stdin", data=payload, code=1)), error)
+        self.assertEqual(self.file.read_bytes(), before)
+        self.command(*flags, "--gate", "Approve", "--gate", "Review", "--gate", "Release")
+        self.assertIn(b"- Release", self.file.read_bytes())
+        self.command(*cmd, "--replace-gates", "--stdin", data=payload)
+        self.assertEqual(core.parse(self.file.read_bytes().decode(), "Example")[1]["gates"], "- Review")
+        self.command(*flags, "--clear-gates")
+        self.assertEqual(core.parse(self.file.read_bytes().decode(), "Example")[1]["gates"], "")
+
+    def test_doctor_status_and_exit(self):
+        success = 0 if shutil.which("git") else 1
+        self.local.write_text(self.reg.local + "\n[adapters]\nclaude=true\ngeneric=true\n", encoding="utf8")
+        report = self.command("doctor", code=success)
+        self.assertIn("OK  python", report)
+        self.assertIn("HOOK-VERIFIED  adapter claude", report)
+        self.assertIn("CONFIGURED  adapter generic", report)
+        checks = json.loads(self.command("doctor", "--agent", "claude", "--json", code=success))
+        self.assertIs(checks["python"], True)
+        self.assertEqual(checks["adapter claude"], "hook-verified")
+        self.assertNotIn("adapter generic", checks)
+        self.file.unlink()
+        self.assertIn("FAILED  adapter claude", self.command("doctor", "--agent", "claude", code=1))
+        self.local.write_text('[adapters]\ncodex=false\nclaude=true\nclaude_path="../missing"\n')
+        checks = json.loads(self.command("doctor", "--json", code=1))
+        self.assertEqual(checks["adapter codex"], "failed")
+        self.assertEqual(checks["adapter claude"], "failed")
+        self.command("doctor", "--agent", "codex", code=1)
+        self.command("doctor", "--agent", "claude", code=1)
+        checks = json.loads(self.command("doctor", "--agent", "antigravity", "--json", code=success))
+        self.assertEqual(checks["adapter antigravity"], "configured")
+        self.local.write_text('[[workspaces.Example]]\npath="../missing"\naccess="write"\n')
+        self.assertIn("FAIL  workspace 1", self.command("doctor", code=1))
+
     def test_stdin_limits(self):
         self.command("context", "--stdin", data=b"a" * 65537, code=1)
         with subprocess.Popen([*COMMAND, "--root", str(self.root), "context", "--stdin"],
@@ -86,13 +132,25 @@ class PortableTests(Sandbox):
     def test_package_and_matrix(self):
         project = tomllib.loads((KIT / "pyproject.toml").read_text(encoding="utf8"))["project"]
         self.assertEqual(project["scripts"]["brain"], "shared_brain.cli:main")
+        self.assertEqual(project["version"], "0.2.0")
+        self.assertEqual(__version__, project["version"])
         self.assertEqual(project["requires-python"], ">=3.11")
         self.assertEqual(project["dependencies"], [])
         self.assertEqual(project["license"]["text"], "MIT")
         workflow = (KIT / ".github/workflows/test.yml").read_text(encoding="utf8")
         for item in ("windows-latest", "ubuntu-latest", "macos-latest", "3.11", "3.12",
-                     "-I -B -X utf8 -m unittest discover", "examples/demo-brain verify"):
+                     "actions/checkout@v5", "actions/setup-python@v6",
+                     "-I -B -X utf8 -m unittest discover", "examples/demo-brain verify",
+                     "examples/cross-agent-relay/relay_demo.py", "pip install .",
+                     "venv.create(env, with_pip=True)", '"pip", "install", "."',
+                     "Scripts/brain.exe", "bin/brain", '[brain, "--root"', "cwd=work",
+                     'run("--version").strip() == "0.2.0"', 'gate in run("context")',
+                     "Estimated tokens", "Snapshot SHA-256", 'run("status", "--no-color")',
+                     '("claude", "codex", "antigravity")', 'run("doctor", "--agent", agent, "--json")',
+                     'checks["adapter " + agent] == "hook-verified"'):
             self.assertIn(item, workflow)
+        for command in ("init", "add", "checkpoint", "context", "resume", "status", "verify", "doctor"):
+            self.assertIn(f'run("{command}"', workflow)
 
 
 class PrivacyTests(unittest.TestCase):

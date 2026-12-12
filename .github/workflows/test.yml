@@ -11,11 +11,53 @@ jobs:
         python: ["3.11", "3.12"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - run: python -I -B -X utf8 -m unittest discover -s tests -p "test_*.py" -v
       - run: python -I -B -X utf8 brain.py --root examples/demo-brain verify
+      - run: python -I -B -X utf8 examples/cross-agent-relay/relay_demo.py
+      - name: Install with pip install . and smoke-test installed brain
+        shell: python -I -B -X utf8 {0}
+        run: |
+          import json
+          import os
+          import subprocess
+          import tempfile
+          import venv
+          from pathlib import Path
+
+          with tempfile.TemporaryDirectory() as temp:
+              base = Path(temp).resolve()
+              env = base / "venv"
+              venv.create(env, with_pip=True)
+              python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+              brain = env / ("Scripts/brain.exe" if os.name == "nt" else "bin/brain")
+              subprocess.run([python, "-m", "pip", "install", "."], check=True)
+              work = base / "workspace"
+              work.mkdir()
+
+              def run(*args):
+                  return subprocess.check_output(
+                      [brain, "--root", base / "state", *args], cwd=work,
+                      encoding="utf-8", timeout=30)
+
+              assert run("--version").strip() == "0.2.0"
+              run("init")
+              run("add", "Smoke", "--path", work)
+              gate = "Review required"
+              run("checkpoint", "--status", "Ready", "--verified", "Build passed",
+                  "--gate", gate, "--next", "Request review")
+              assert gate in run("context")
+              pack = run("resume")
+              assert "Estimated tokens" in pack and "Snapshot SHA-256" in pack
+              assert "Smoke" in run("status", "--no-color")
+              assert "Verification passed" in run("verify")
+              for agent in ("claude", "codex", "antigravity"):
+                  checks = json.loads(run("doctor", "--agent", agent, "--json"))
+                  assert checks["adapter " + agent] == "hook-verified", checks
+                  print(agent, checks["adapter " + agent])
+              print("brain 0.2.0 installed CLI smoke passed")

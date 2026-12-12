@@ -56,6 +56,31 @@ export SHARED_BRAIN_HOME="$(cd ../brain && pwd)"
 $env:SHARED_BRAIN_HOME = (Resolve-Path ../brain).Path
 ```
 
+## Cross-Agent Relay (< 5 minutes)
+
+From the checkout with Git on PATH, run the [relay demo](examples/cross-agent-relay/).
+On Windows, replace `python3` with `py -3`.
+
+```sh
+python3 -I -B -X utf8 examples/cross-agent-relay/relay_demo.py
+```
+
+Claude Code records **Owner approval required before production migration**.
+Codex CLI receives it at session start, proves an omitted gate blocks the
+write, then saves the gate and evidence with `--if-match`. Antigravity / Gemini
+receives the warning and gate once, then resumes from the same handoff.
+The demo drives local CLI hooks using temporary data. It needs no agent accounts.
+
+| Measured output | UTF-8 bytes / cap | Gate |
+| --- | ---: | --- |
+| Claude context | 89 / 1,024 | Before first checkpoint |
+| Codex context | 158 / 1,024 | Preserved |
+| Antigravity context | 203 / 1,024 | Preserved |
+| Resume | 308 / 1,536 | Preserved |
+| Handoff (21 / 60 lines) | 322 / 4,096 | Preserved |
+
+Context counts cover the snapshot inside the JSON, excluding the warning.
+
 ## Command reference
 
 Root lookup prefers `--root`, then `SHARED_BRAIN_HOME`, then `brain_root` in
@@ -68,10 +93,10 @@ the platform config, then a `brain.toml` in the current directory. Use
 | `brain add Example --path .` | Create the project card and first handoff. The optional path registers an existing local directory. Set shared access with `--access` and machine access with `--local-access`. |
 | `brain context` | Read a bounded snapshot for session start. Use `--diagnose` to print the selection and byte count to stderr. |
 | `brain resume` | Prepare a continuation with a token estimate and snapshot hash when space permits. Use `--full` for the handoff budget or `--copy` for the system clipboard. |
-| `brain checkpoint --status "Ready"` | Replace the snapshot. Repeat `--verified`, `--gate`, and `--next` for additional entries, or supply a JSON object with `--stdin`. Preview with `--dry-run`. |
+| `brain checkpoint --status "Ready"` | Replace the snapshot. Repeat `--gate` for every unresolved gate. Use `--replace-gates` or `--clear-gates` for deliberate changes. Guard writes with `--if-match` (12–64 hex characters). |
 | `brain status --no-color` | Inspect local Git drift per workspace. `--timeout` sets seconds per workspace. `--strict` exits with code 2 if any row is outside `READY` or `ARCHIVED`. |
 | `brain verify` | Check the registry, generated index, cards, and handoffs. `--repair-index` regenerates only the index. |
-| `brain doctor` | Check Python, Git, directories, mapped workspaces, and configured adapters. `--emit-config AGENT` prints a configuration snippet without installing it. |
+| `brain doctor` | Check Python, Git, directories, mapped workspaces, and configured adapters. Use `--agent NAME --json` to test one adapter or `--emit-config NAME` to print its snippet. |
 | `brain sync --target generic:copy:../local-skills` | Preview skill installation. Add `--profile NAME` to include a skill group and `--apply` to publish the plan. |
 
 `context`, `resume`, and `checkpoint` select the deepest matching workspace.
@@ -156,6 +181,14 @@ brain context --agent codex --stdin
 brain context --agent antigravity --stdin
 ```
 
+Run `brain doctor --agent claude --json` (or use `codex` or `antigravity`).
+With a readable mapping, doctor sends a dry-run JSON request to the real
+`context --stdin` command and checks the response. `hook-verified` confirms
+this local round trip. It does not establish that a host installed the hook.
+`configured` means configuration checks passed without a round trip, as
+with an unmapped Brain or a snippet-only adapter. `failed` indicates a
+disabled adapter, invalid adapter path, or unsuccessful hook check.
+
 **Fallback for Gemini or any interactive agent.** Add this instruction to
 the workspace rules, or run the command manually and paste its output.
 
@@ -204,9 +237,16 @@ messages = [
 
 ### Prevent lost updates
 
-A checkpoint replaces the whole handoff. Carry forward unresolved gates.
+A checkpoint replaces the whole handoff. Repeat `--verified`, `--gate`, and
+`--next` for multiple entries, or send JSON with `--stdin`. By default,
+omitting or changing an existing gate rejects the write, even in a dry run.
+You can add gates while retaining all existing ones. To change the list
+deliberately, pass `--replace-gates` with the new list or `--clear-gates`
+without gate entries. These flags are mutually exclusive.
+
 Read **Snapshot SHA-256** with `brain resume --full`. If the digest is clipped,
-hash the original handoff file. Replace `HASH` below with that digest.
+hash the original handoff file. Replace `HASH` with the full digest or a
+prefix. `--if-match` accepts 12–64 hexadecimal characters.
 Review the dry-run receipt before running the second command.
 
 ```sh
