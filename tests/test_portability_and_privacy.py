@@ -209,7 +209,15 @@ class PrivacyTests(unittest.TestCase):
                           and not d.startswith(".brain-test-")]
             for name in files:
                 path = Path(directory) / name
-                text = path.read_text(encoding="utf8")
+                if path.relative_to(KIT).as_posix() in {
+                    "assets/demo.gif", "assets/demo.mp4", "assets/social-preview.png",
+                }:
+                    # Scan printable metadata without mistaking random compressed
+                    # bytes for three-character drive prefixes.
+                    data = path.read_bytes().decode("utf8", errors="replace")
+                    text = "\n".join(re.findall(r"[^\x00-\x1f\x7f\ufffd]{6,}", data))
+                else:
+                    text = path.read_text(encoding="utf8")
                 self.assertFalse(self.machine.search(text), path.relative_to(KIT))
                 self.assertNotIn(str(KIT), text)
                 self.assertNotIn(str(Path.home()), text)

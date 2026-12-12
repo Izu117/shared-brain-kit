@@ -1,52 +1,93 @@
-# Shared Brain Kit
+# shared-brain-kit
 
-Pick up a project in a fresh agent session without replaying the conversation.
-Shared Brain Kit keeps one Markdown handoff per project. It tells the next
-agent what changed, what you verified, what still needs approval, and what to
-do next. The CLI selects the handoff by workspace and checks it against Git.
+Claude Code tested the migration. Codex added rollback tests. When you
+switch to Antigravity, who remembers that production still needs approval?
 
-**Python 3.11+ · Standard library only · [MIT](LICENSE)**
+`brain` keeps one Markdown handoff per project and checks it against Git.
+If Codex leaves the approval gate out of its checkpoint, **the write fails
+and the previous handoff stays intact**. The next agent sees the gate first,
+then the status, next step, and recorded test results.
 
-No inference, model server, or network connection is required. Install Git for
-revision checks and a passing `doctor` report. Without a usable revision, you
-can still read the handoff.
+![shared-brain-kit demo](assets/demo.gif)
 
-## Quick start
+## Installation & Setup
 
-From the kit checkout, choose one block. Both create a separate Brain in
-`../brain` and register the current directory as the example workspace.
-Use a fresh Brain directory.
+Python 3.11+ · Standard library only at runtime · [MIT](LICENSE)
 
-**macOS and Linux**
+Have Git on PATH for installation from GitHub, revision checks, and a passing
+`doctor` report. Once installed, the CLI runs offline.
+
+### Method 1. Install the `brain` CLI
+
+Version 0.2.0 is available from GitHub. It hasn't been published to PyPI.
 
 ```sh
-python3 -I -B -X utf8 brain.py init ../brain
-python3 -I -B -X utf8 brain.py --root ../brain add Example --path .
-python3 -I -B -X utf8 brain.py --root ../brain checkpoint --status "Parser ready" --gate "Review multiline input" --next "Add a blank-line case"
-python3 -I -B -X utf8 brain.py --root ../brain context
+uv tool install git+https://github.com/Izu117/shared-brain-kit.git@v0.2.0
 ```
 
-**Windows PowerShell**
+Or, inside an activated virtual environment, run
 
-```powershell
-py -3 -I -B -X utf8 brain.py init ../brain
-py -3 -I -B -X utf8 brain.py --root ../brain add Example --path .
-py -3 -I -B -X utf8 brain.py --root ../brain checkpoint --status "Parser ready" --gate "Review multiline input" --next "Add a blank-line case"
-py -3 -I -B -X utf8 brain.py --root ../brain context
+```sh
+pip install git+https://github.com/Izu117/shared-brain-kit.git@v0.2.0
 ```
 
-Look for `Review multiline input` under **Gates**. A gate is a condition the
-next agent must check before proceeding. Gates get first claim on the context
-budget, even when other sections are clipped.
+### Method 2. Run from a clone
 
-### Optional installation
+```sh
+git clone --branch v0.2.0 https://github.com/Izu117/shared-brain-kit.git
+cd shared-brain-kit
+python brain.py --help
+```
 
-Run `pipx install .` or `uv tool install .` from the checkout to install
-`brain`. For zero-install use, replace `brain` below with the launcher
-for your platform and the path to `brain.py`.
+No installation needed. Replace the leading `brain` in each command below
+with `python brain.py` to try it in the clone. Use `python3` or `py -3`
+if that's how you launch Python 3.11+.
 
-To find the same Brain from any workspace, set `SHARED_BRAIN_HOME` in your
-shell. For the quick start, run the appropriate command from the kit checkout.
+### Four-step quickstart
+
+Start in the project you want to hand off. Stay there for all four steps.
+Use a fresh sibling directory named `brain` for the registry and handoffs.
+
+**1. Create the Brain.**
+
+```sh
+brain init ../brain
+```
+
+**2. Register the current directory as Demo.** The local mapping lets
+`brain` select the project when an agent starts in this workspace.
+
+```sh
+brain --root ../brain add Demo --path .
+```
+
+**3. Save a checkpoint.** This replaces `../brain/handoffs/Demo.md`.
+The test result is example text. The CLI records what you supply and
+doesn't run the tests or block a production deployment.
+
+```sh
+brain --root ../brain checkpoint --status "Migration script tested" --verified "pytest 42/42 passed" --gate "Owner approval required before prod migration" --next "Add rollback tests"
+brain --root ../brain context
+```
+
+**4. Preview skill sync and check the hooks.** Look for the approval
+requirement under `Gates` above and `HOOK-VERIFIED` for each adapter below.
+
+```sh
+brain --root ../brain sync --target generic:copy:../local-skills
+brain --root ../brain doctor
+brain --root ../brain doctor --agent claude
+brain --root ../brain doctor --agent codex
+brain --root ../brain doctor --agent antigravity
+```
+
+`sync` previews skill files. It only writes them with `--apply`.
+`doctor` tests the local hook commands. Neither edits your agent settings.
+
+### Connect the agents
+
+Set `SHARED_BRAIN_HOME` in the shell that launches your agents so they can
+find the same Brain from any directory. Run one of these from the workspace.
 
 ```sh
 export SHARED_BRAIN_HOME="$(cd ../brain && pwd)"
@@ -56,20 +97,32 @@ export SHARED_BRAIN_HOME="$(cd ../brain && pwd)"
 $env:SHARED_BRAIN_HOME = (Resolve-Path ../brain).Path
 ```
 
-## Cross-Agent Relay (< 5 minutes)
-
-From the checkout with Git on PATH, run the [relay demo](examples/cross-agent-relay/).
-On Windows, replace `python3` with `py -3`.
+Generate the [hook snippets](#agent-integration) and merge each into the
+matching host configuration. Claude Code and Codex use `SessionStart`.
+Antigravity uses `PreInvocation` where supported. The snippets expect
+`brain` on PATH. For a clone, substitute the Python launcher and the absolute
+path to `brain.py` in your local hook command.
 
 ```sh
-python3 -I -B -X utf8 examples/cross-agent-relay/relay_demo.py
+brain doctor --emit-config claude
+brain doctor --emit-config codex
+brain doctor --emit-config antigravity
 ```
 
-Claude Code records **Owner approval required before production migration**.
-Codex CLI receives it at session start, proves an omitted gate blocks the
-write, then saves the gate and evidence with `--if-match`. Antigravity / Gemini
-receives the warning and gate once, then resumes from the same handoff.
-The demo drives local CLI hooks using temporary data. It needs no agent accounts.
+### Reproduce the demo
+
+Run the [relay](examples/cross-agent-relay/) from the kit checkout.
+It simulates the hosts with temporary data and calls the real CLI.
+No agent accounts are needed.
+
+```sh
+python -I -B -X utf8 examples/cross-agent-relay/relay_demo.py
+```
+
+The relay checks that dropping a gate fails without changing the file,
+then retries with the gate and a 12-character `--if-match` hash prefix.
+Its sample uses different wording from the [video](assets/demo.mp4), where
+the Antigravity snapshot is 186 bytes.
 
 | Measured output | UTF-8 bytes / cap | Gate |
 | --- | ---: | --- |
@@ -158,10 +211,6 @@ If a workspace also stores handoffs, `add --revision-mode content` excludes
 Git comparisons use local refs. Refresh upstream information separately.
 
 ## Agent integration
-
-Make `brain` available on the agent's PATH and pass `SHARED_BRAIN_HOME` to
-its process. Review the generated snippet and merge it into the host's
-configuration yourself. Use the fallback when the host lacks a matching hook.
 
 | Host | Generate a snippet | How the kit delivers context |
 | --- | --- | --- |
