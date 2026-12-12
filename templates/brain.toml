@@ -1,0 +1,18 @@
+schema_version = 1
+
+[budgets]
+context_bytes = 1024
+resume_bytes = 1536
+handoff_bytes = 4096
+handoff_lines = 60
+card_bytes = 2560
+card_lines = 30
+
+[skills]
+default = ["resume", "compact-all"]
+
+[privacy]
+allow_absolute_paths = false
+forbidden_patterns = []
+
+[projects]

@@ -1,0 +1,202 @@
+"""Shared Brain command line."""
+import argparse
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+from . import __version__, adapters, core, git_ops, sync
+from .core import ACCESS, AGENTS, READ_LIMIT, BrainError, Registry, require
+
+
+def stdin_json(timeout=2):
+    """Use raw reads so an abandoned pipe cannot block interpreter shutdown."""
+    result = queue.Queue()
+
+    def receive():
+        try:
+            data = bytearray()
+            while len(data) <= READ_LIMIT:
+                chunk = os.read(sys.stdin.fileno(), READ_LIMIT + 1 - len(data))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            result.put(data)
+        except OSError:
+            result.put(None)
+
+    threading.Thread(target=receive, daemon=True).start()
+    try:
+        data = result.get(timeout=timeout)
+    except queue.Empty:
+        raise BrainError("Input timed out.")
+    require(data and len(data) <= READ_LIMIT, "Empty or oversized JSON input.")
+    payload = json.loads(data.decode())
+    require(isinstance(payload, dict), "Expected a JSON object.")
+    return payload
+
+
+def parser():
+    root = argparse.ArgumentParser(prog="brain", description="Portable project handoffs")
+    root.add_argument("--version", action="version", version=__version__)
+    root.add_argument("--root", help="Brain directory")
+    commands = root.add_subparsers(dest="command", required=True)
+    for name, help_text in (
+        ("init", "Create a Brain"), ("add", "Register a project"),
+        ("context", "Read bounded session context"), ("resume", "Prepare a continuation pack"),
+        ("checkpoint", "Publish a handoff"), ("status", "Inspect workspace drift"),
+        ("verify", "Validate index, cards and handoffs"), ("doctor", "Check the local setup"),
+        ("sync", "Preview or install selected skills"),
+    ):
+        p = commands.add_parser(name, help=help_text)
+        p.add_argument("--root", default=argparse.SUPPRESS)
+        p.add_argument("--json", action="store_true")
+        if name == "init":
+            p.add_argument("directory", nargs="?")
+        if name == "add":
+            p.add_argument("project")
+            p.add_argument("--path", "--workspace")
+            p.add_argument("--access", "--default-access", choices=ACCESS, default="write")
+            p.add_argument("--local-access", choices=ACCESS, default="write")
+            p.add_argument("--revision-mode", choices=("head", "content"), default="head")
+        if name in ("context", "resume", "checkpoint"):
+            p.add_argument("--project")
+            p.add_argument("--cwd")
+        if name in ("context", "doctor"):
+            p.add_argument("--agent", choices=AGENTS)
+        if name in ("context", "checkpoint"):
+            p.add_argument("--stdin", action="store_true")
+        if name == "context":
+            p.add_argument("--diagnose", action="store_true")
+        if name == "resume":
+            p.add_argument("--full", action="store_true")
+            p.add_argument("--copy", action="store_true")
+        if name == "checkpoint":
+            p.add_argument("--status")
+            for key in ("verified", "gate", "next"):
+                p.add_argument("--" + key, action="append", default=[])
+            p.add_argument("--if-match")
+            p.add_argument("--dry-run", action="store_true")
+        if name == "verify":
+            p.add_argument("--repair-index", action="store_true")
+        if name == "status":
+            p.add_argument("--strict", action="store_true")
+            p.add_argument("--no-color", action="store_true")
+            p.add_argument("--timeout", type=float, default=4)
+        if name == "doctor":
+            p.add_argument("--emit-config", choices=AGENTS)
+        if name == "sync":
+            group = p.add_mutually_exclusive_group()
+            group.add_argument("--dry-run", action="store_true")
+            group.add_argument("--apply", action="store_true")
+            p.add_argument("--force", action="store_true")
+            p.add_argument("--adopt-existing", action="store_true")
+            p.add_argument("--skills-dir")
+            p.add_argument("--profile", action="append", default=[])
+            p.add_argument("--target", action="append", default=[])
+    return root
+
+
+def output(value):
+    if isinstance(value, str):
+        sys.stdout.write(value)
+    else:
+        print(json.dumps(value, ensure_ascii=False))
+
+
+def display_status(reg, args):
+    require(0 <= args.timeout <= 600, "Invalid timeout.")
+    rows = list(git_ops.rows(reg, args.timeout))
+    if args.json:
+        output(rows)
+    else:
+        color = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
+        width = max([len(row["project"]) for row in rows] + [7])
+        print(f"{'PROJECT':<{width}}  WORKSPACE  ACCESS     STATUS")
+        for row in rows:
+            code = row["status"]
+            if color:
+                hue = 32 if code == "READY" else 90 if code == "ARCHIVED" else 33
+                code = f"\033[{hue}m{code}\033[0m"
+            print(f"{row['project']:<{width}}  {row['workspace']:>9}  {row['access']:<9}  {code}")
+    drift = any(r["status"] not in ("READY", "ARCHIVED") for r in rows)
+    return 2 if drift and args.strict else 0
+
+
+def run(args):
+    cmd = args.command
+    if cmd == "init":
+        core.initialize(args.directory or args.root or os.environ.get("SHARED_BRAIN_HOME") or Path.cwd())
+        output({"initialized": True} if args.json else "Brain initialized.\n")
+        return 0
+    if cmd == "doctor" and args.emit_config:
+        output(adapters.snippet(args.emit_config))
+        return 0
+    root = core.discover(args.root)
+    reg = Registry(root)
+    if cmd == "add":
+        core.add(root, args.project, args.path, args.access, args.revision_mode, args.local_access)
+        output({"project": args.project} if args.json else "Project added.\n")
+    elif cmd == "verify":
+        errors = reg.verify(args.repair_index)
+        output({"errors": errors} if args.json else "\n".join(errors or ["Verification passed."]) + "\n")
+        return int(bool(errors))
+    elif cmd == "doctor":
+        checks = adapters.doctor(reg, args.agent)
+        output(checks if args.json else "".join(f"{'OK' if ok else 'FAIL'}  {k}\n" for k, ok in checks.items()))
+        return int(not all(checks.values()))
+    elif cmd == "status":
+        return display_status(reg, args)
+    elif cmd == "sync":
+        output(sync.sync(reg, args.profile, args.skills_dir, args.target, args.apply,
+                         args.adopt_existing, args.force))
+    else:
+        payload = stdin_json() if getattr(args, "stdin", False) else {}
+        if cmd == "context" and args.stdin:
+            if args.agent == "antigravity" and payload.get("invocationNum", 0) != 0:
+                output({"injectSteps": []})
+                return 0
+            require(isinstance(payload.get("cwd"), str) and payload["cwd"], "Missing hook cwd.")
+            args.cwd = args.cwd or payload["cwd"]
+        workspace = reg.select(args.project, args.cwd)
+        revision = git_ops.inspect(workspace.path, reg.projects[workspace.project]["revision_mode"])
+        if cmd == "checkpoint":
+            if args.stdin:
+                require(not (args.status or args.verified or args.gate or args.next),
+                        "Choose either JSON or checkpoint flags.")
+            else:
+                payload = dict(status=args.status, verified=args.verified, gates=args.gate, next=args.next)
+            output(core.checkpoint(reg, workspace, payload, revision, args.if_match, args.dry_run))
+        else:
+            text = core.context(reg, workspace, revision, cmd == "resume", getattr(args, "full", False))
+            if cmd == "resume":
+                if args.copy:
+                    adapters.clipboard(text)
+                output(dict(context=text, estimated_tokens=(len(text.encode()) + 3) // 4) if args.json else text)
+            else:
+                if args.diagnose:
+                    print(f"Matched {workspace.project} ({workspace.access}), {len(text.encode())} bytes.",
+                          file=sys.stderr)
+                output(adapters.envelope(args.agent, text, args.json))
+    return 0
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", newline="\n")
+    args = parser().parse_args(argv)
+    try:
+        return run(args)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, re.error,
+            subprocess.SubprocessError) as error:
+        message = str(error) if isinstance(error, BrainError) else "Invalid input or unavailable resource."
+        if args.json:
+            output({"error": message})
+        else:
+            print("Error: " + message, file=sys.stderr)
+        return 1

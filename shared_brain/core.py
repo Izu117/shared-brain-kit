@@ -1,0 +1,497 @@
+"""Registry, filesystem boundaries, privacy and snapshot operations."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+import time
+import tomllib
+import unicodedata
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+READ_LIMIT = 64 * 1024
+DEFAULTS = dict(context_bytes=1024, resume_bytes=1536, handoff_bytes=4096,
+                handoff_lines=60, card_bytes=2560, card_lines=30)
+AGENTS = ("claude", "codex", "antigravity", "cursor", "generic")
+ACCESS = ("read-only", "write")
+MARKER = "INCOMPLETE: gates exceed budget; run brain resume --full"
+PACKAGE = Path(__file__).resolve().parent
+ASSETS = PACKAGE if (PACKAGE / "templates").is_dir() else PACKAGE.parent
+
+
+class BrainError(ValueError):
+    """Only pass safe, public diagnostics here."""
+
+
+class AmbiguousWorkspaceError(BrainError):
+    pass
+
+
+def require(condition, message="Invalid configuration."):
+    if not condition:
+        raise BrainError(message)
+
+
+def identifier(value):
+    require(isinstance(value, str) and re.fullmatch(r"[\w][\w.-]{0,79}", value)
+            and not value.endswith(".") and not re.match(
+                r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", value),
+            "Invalid portable identifier.")
+    return value
+
+
+def config_file():
+    if sys.platform == "win32":
+        return Path(os.environ["APPDATA"]) / "SharedBrain/config.toml"
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/SharedBrain/config.toml"
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "shared-brain/config.toml"
+
+
+def discover(explicit=None):
+    path = explicit or os.environ.get("SHARED_BRAIN_HOME")
+    if not path:
+        config = config_file()
+        if config.is_file():
+            path = tomllib.loads(read(config).decode())["brain_root"]
+            require(isinstance(path, str) and path, "Invalid brain_root.")
+            path = config.parent / Path(path).expanduser()
+        else:
+            require((Path.cwd() / "brain.toml").is_file(), "No Brain found. Specify --root.")
+            path = Path.cwd()
+    return trusted_root(path)
+
+
+def trusted_root(path):
+    root = Path(path).expanduser().resolve(strict=True)
+    require(root.is_dir(), "Trusted root must be a directory.")
+    return root
+
+
+def is_link(info):
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def below(root, relative):
+    """Check descendants only. Caller has canonicalized the trust boundary."""
+    rel = Path(relative)
+    require(not rel.anchor and ".." not in rel.parts, "Path escapes trusted root.")
+    path = root
+    for part in rel.parts:
+        require(":" not in part, "Invalid path component.")
+        path /= part
+        try:
+            require(not is_link(path.lstat()), "Linked path below trusted root.")
+        except FileNotFoundError:
+            continue
+    return path
+
+
+def read(path, limit=READ_LIMIT):
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode) and not is_link(before), "Unsafe file.")
+    require(before.st_size <= limit, "File exceeds read limit.")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(os.path.samestat(before, info), "File changed during open.")
+        data = stream.read(limit + 1)
+        require(len(data) <= limit and os.path.samestat(info, path.lstat()), "File changed during read.")
+        return data
+
+
+def atomic(path, data):
+    """Publish complete bytes on the same filesystem, then check readback."""
+    require(len(data) <= READ_LIMIT, "File exceeds read limit.")
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".brain-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+        require(read(path) == data, "Write verification failed.")
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+@contextmanager
+def exclusive(path):
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        age = time.time() - path.lstat().st_mtime
+        if age > 600:
+            raise BrainError("Possibly stale lock. Check for a writer before manual removal.")
+        raise BrainError("Another writer holds the lock.")
+    try:
+        identity = os.fstat(fd)
+        os.write(fd, str(os.getpid()).encode())
+        yield
+    finally:
+        os.close(fd)
+        if os.path.samestat(identity, path.lstat()):
+            path.unlink()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# Keep the same detection rules for publication, validation and display.
+PRIVATE = re.compile(
+    r"-----BEGIN [^\r\n-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^\r\n-]*PRIVATE KEY-----|\Z)"
+    r"|(?:sk[-_]|gh[pousr]_|github_pat_|glpat-|npm_|AIza|AKIA|ASIA|xox\w*-|[sr]k_live_|whsec_|pypi-)[\w.+=/-]{6,}"
+    r"|eyJ[\w-]+\.[\w-]+\.[\w-]*"
+    r"|(?i:\b(?:Basic|Bearer)\s+\S+)"
+    r"""|(?i:\b(?:password|passwd|pwd|passphrase|api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|(?:aws_)?secret[_-]?access[_-]?key)\b["']?\s*[:=]\s*[^\r\n]+)"""
+    r"|[a-zA-Z][\w+.-]*://[^\s/@]+:[^\s/]+@"
+    r"|(?<![\w.%+-])[\w.%+-]+(?:@|%40)[\w.-]+\.[\w-]+")
+# Require a known POSIX root so Markdown commands and routes remain portable.
+ABSOLUTE = re.compile(
+    r"""(?i)(?:(?<![\w?])[a-z]:[\\/]"""
+    r"""|\\\\[^\\\s"'`<>|)\]]+\\+[^\\\s"'`<>|)\]]"""
+    r"""|(?<![\w:/])/(?:Users|home|Volumes|mnt|media|opt|var|tmp|etc|private|root|srv|usr"""
+    r"""|bin|sbin|boot|dev|lib|lib64|proc|run|sys|Applications|Library|System|workspace)(?![\w.-]))"""
+    r"""[^\s"'`<>|)\]]*""")
+
+
+class Privacy:
+    def __init__(self, patterns=(), *, allow_absolute_paths=False):
+        require(isinstance(patterns, (tuple, list)) and all(isinstance(p, str) and p for p in patterns))
+        require(type(allow_absolute_paths) is bool)
+        self.rules = [PRIVATE]
+        if not allow_absolute_paths:
+            self.rules.append(ABSOLUTE)
+        self.rules.extend(re.compile(p) for p in patterns)
+
+    def sensitive(self, text):
+        return any(rule.search(text) for rule in self.rules)
+
+    def redact(self, text):
+        for rule in self.rules:
+            text = rule.sub("[REDACTED]", text)
+        return text
+
+    def check(self, text):
+        require(not self.sensitive(text), "Sensitive content or absolute path rejected. Review input.")
+
+
+def names(values):
+    require(isinstance(values, list))
+    return [identifier(v) for v in values]
+
+
+def table(value):
+    require(isinstance(value, dict))
+    return value
+
+
+def local_path(root, value):
+    require(isinstance(value, str) and value.strip())
+    return root / Path(value).expanduser()
+
+
+@dataclass(frozen=True)
+class Workspace:
+    project: str
+    path: Path | None
+    access: str
+
+
+class Registry:
+    def __init__(self, root):
+        self.root = root
+        self.raw = self.file("brain.toml").decode()
+        config = tomllib.loads(self.raw)
+        require(type(config.get("schema_version")) is int and config["schema_version"] == 1)
+        require(set(config) <= {"schema_version", "budgets", "skills", "profiles", "privacy", "projects"})
+        privacy = table(config.get("privacy", {}))
+        self.privacy = Privacy(privacy.get("forbidden_patterns", []),
+                               allow_absolute_paths=privacy.get("allow_absolute_paths", False))
+        budgets = table(config.get("budgets", {}))
+        require(budgets.keys() <= DEFAULTS.keys())
+        self.budgets = DEFAULTS | budgets
+        for key, value in self.budgets.items():
+            limit = READ_LIMIT if key in ("context_bytes", "resume_bytes") else DEFAULTS[key]
+            require(type(value) is int and 0 < value <= limit, "Invalid budget.")
+        require(min(self.budgets[k] for k in ("context_bytes", "resume_bytes", "handoff_bytes"))
+                >= len(MARKER) + 1, "Budget cannot fit the gate warning.")
+        self.skills = names(table(config.get("skills", {})).get("default", ["resume", "compact-all"]))
+        self.profiles = {identifier(k): names(table(v)["skills"])
+                         for k, v in table(config.get("profiles", {})).items()}
+        self.projects = table(config.get("projects", {}))
+        self.workspaces = []
+        seen = set()
+        for key, p in self.projects.items():
+            self.privacy.check(identifier(key))
+            require(key.casefold() not in seen, "Project name collision.")
+            seen.add(key.casefold())
+            require(set(table(p)) <= {"state", "default_access", "revision_mode", "profiles"})
+            require(p["state"] in ("active", "archived") and p["default_access"] in ACCESS)
+            require(p.setdefault("revision_mode", "head") in ("head", "content"))
+            require(set(names(p.get("profiles", []))) <= self.profiles.keys())
+        local = below(root, "workspaces.local.toml")
+        self.local = read(local).decode() if local.exists() else ""
+        settings = tomllib.loads(self.local)
+        require(set(settings) <= {"workspaces", "adapters"})
+        self.adapters = table(settings.get("adapters", {}))
+        for key, value in self.adapters.items():
+            if key.endswith("_path"):
+                require(key[:-5] in AGENTS)
+                local_path(root, value)
+            else:
+                require(key in AGENTS and type(value) is bool)
+        for key, entries in table(settings.get("workspaces", {})).items():
+            require(key in self.projects and isinstance(entries, list))
+            for row in entries:
+                require(set(table(row)) <= {"path", "access"} and row["access"] in ACCESS)
+                path = local_path(root, row["path"])
+                self.workspaces.append(Workspace(key, path, self.effective(key, row["access"])))
+
+    def file(self, relative):
+        return read(below(self.root, relative))
+
+    def effective(self, key, access="write"):
+        p = self.projects[key]
+        if p["state"] == "archived" or "read-only" in (p["default_access"], access):
+            return "read-only"
+        return "write"
+
+    def select(self, project=None, cwd=None):
+        if project:
+            require(project in self.projects, "Unknown project.")
+        candidates = [w for w in self.workspaces if not project or w.project == project]
+        if project and not candidates:
+            return Workspace(project, None, self.effective(project))
+        current = Path(cwd or Path.cwd()).absolute()
+        require(".." not in current.parts, "Invalid workspace path.")
+        matches = []
+        for w in candidates:
+            try:
+                root = trusted_root(w.path)
+            except FileNotFoundError:
+                continue
+            # Compare both spellings so an OS alias above the root is fine.
+            for spelling in (Path(os.path.abspath(w.path)), root):
+                if current.is_relative_to(spelling):
+                    child = below(root, current.relative_to(spelling))
+                    require(child.is_dir(), "Workspace directory is unavailable.")
+                    matches.append((len(root.parts), Workspace(w.project, root, w.access)))
+                    break
+        if matches:
+            depth = max(n for n, _ in matches)
+            best = {w for n, w in matches if n == depth}
+            if len(best) == 1:
+                return best.pop()
+            raise AmbiguousWorkspaceError("Ambiguous workspace.")
+        if project and len(candidates) == 1:
+            w = candidates[0]
+            return Workspace(project, trusted_root(w.path), w.access)
+        if project and candidates:
+            raise AmbiguousWorkspaceError("Select a specific workspace with --cwd.")
+        raise BrainError("No matching workspace.")
+
+    def index(self):
+        rows = ["<!-- GENERATED FROM brain.toml — DO NOT EDIT -->", "", "# Brain index", "",
+                "| Project | State | Access | Revision | Snapshot | Card |",
+                "| --- | --- | --- | --- | --- | --- |"]
+        for key, p in sorted(self.projects.items()):
+            rows.append(f"| {key} | {p['state']} | {self.effective(key)} | {p['revision_mode']} | "
+                        f"[Snapshot](handoffs/{key}.md) | [Card](projects/{key}.md) |")
+        return ("\n".join(rows) + "\n").encode()
+
+    def verify(self, repair=False):
+        errors = []
+        if PRIVATE.search(self.raw) or ABSOLUTE.search(self.raw):
+            errors.append("Sensitive registry content")
+        path = below(self.root, "BRAIN_INDEX.md")
+        if repair:
+            atomic(path, self.index())
+        if not path.exists() or read(path) != self.index():
+            errors.append("Index mismatch")
+        for key in sorted(self.projects):
+            for folder, kind in (("projects", "card"), ("handoffs", "handoff")):
+                try:
+                    data = self.file(f"{folder}/{key}.md")
+                    validate_size(data, self.budgets, kind)
+                    self.privacy.check(data.decode())
+                    if kind == "handoff":
+                        parse(data.decode(), key)
+                except (ValueError, OSError, KeyError):
+                    errors.append(f"{key}: invalid, sensitive or missing {kind}")
+        return errors
+
+
+def asset(name):
+    return read(below(ASSETS, f"templates/{name}")).decode()
+
+
+def initialize(path):
+    path = Path(path).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+    root = trusted_root(path)
+    require(not below(root, "brain.toml").exists(), "Brain already exists.")
+    for folder in ("projects", "handoffs"):
+        below(root, folder).mkdir(exist_ok=True)
+    ignore = below(root, ".gitignore")
+    previous = read(ignore) if ignore.exists() else b""
+    atomic(ignore, previous + b"\n/workspaces.local.toml\n/handoffs/.*.lock\n.brain-*\n")
+    atomic(root / "brain.toml", asset("brain.toml").encode())
+    atomic(below(root, "BRAIN_INDEX.md"), Registry(root).index())
+
+
+def add(root, name, path, access, mode, local_access="write"):
+    key = identifier(name)
+    with exclusive(below(root, ".brain-registry.lock")):
+        reg = Registry(root)
+        reg.privacy.check(key)
+        require(key.casefold() not in {k.casefold() for k in reg.projects}, "Project already exists.")
+        files = {}
+        for folder, template in (("projects", "project"), ("handoffs", "handoff")):
+            dest = below(root, f"{folder}/{key}.md")
+            require(not dest.exists() and dest.parent.is_dir(), "Project file conflict.")
+            data = asset(template + ".md").format(project=key).encode()
+            validate_size(data, reg.budgets, "card" if folder == "projects" else "handoff")
+            files[dest] = data
+        config = (reg.raw + f'\n[projects."{key}"]\nstate = "active"\ndefault_access = "{access}"\n'
+                  f'revision_mode = "{mode}"\n')
+        files[root / "brain.toml"] = config.encode()
+        if path:
+            workspace = trusted_root(path)
+            local = (reg.local + f'\n[[workspaces."{key}"]]\npath = {json.dumps(str(workspace), ensure_ascii=False)}'
+                     f'\naccess = "{local_access}"\n')
+            files[root / "workspaces.local.toml"] = local.encode()
+        index = below(root, "BRAIN_INDEX.md")
+        for dest, data in files.items():
+            atomic(dest, data)
+        atomic(index, Registry(root).index())
+
+
+def validate_size(data, budgets, kind="handoff"):
+    require(len(data) <= budgets[kind + "_bytes"] and
+            len(data.decode().splitlines()) <= budgets[kind + "_lines"],
+            f"Rendered {kind} exceeds budget.")
+
+
+SECTIONS = ("status", "verified", "gates", "next")
+HEADING = re.compile(
+    r"(?i)^(?:#{1,6}\s*|[-*]\s+)?(?:\*\*)?(status|verified|(?:pending )?gates?|next(?: steps?)?)"
+    r"(?:\*\*)?\s*(?:[:\-]\s*(?:\*\*)?\s*(.*))?$")
+
+
+def parse(text, project):
+    text = unicodedata.normalize("NFC", text.replace("\r\n", "\n"))
+    meta = {}
+    if text.startswith("+++\n"):
+        _, separator, body = text[4:].partition("\n+++\n")
+        require(separator, "Invalid handoff header.")
+        meta = tomllib.loads(_)
+        require(meta["schema"] == 1 and meta["project"] == project, "Handoff identity mismatch.")
+        text = body
+    fields = {k: [] for k in SECTIONS}
+    section = "status"
+    for line in text.splitlines():
+        match = HEADING.fullmatch(line.strip())
+        if match:
+            label, line = match.groups()
+            section = next(k for k in SECTIONS if k.rstrip("s") in label.lower())
+            if not line:
+                continue
+        elif line == "# " + project:
+            continue
+        if line.strip():
+            fields[section].append(line)
+    return meta, {k: "\n".join(v) for k, v in fields.items()}
+
+
+def normalize(payload, privacy):
+    require(isinstance(payload, dict) and payload.keys() <= set(SECTIONS), "Invalid checkpoint fields.")
+    result = {}
+    for key in SECTIONS:
+        values = [payload.get(key)] if key == "status" else payload.get(key, [])
+        require(isinstance(values, list), "Expected a list.")
+        result[key] = []
+        for item in values:
+            require(isinstance(item, str) and item.strip() and len(item.splitlines()) == 1
+                    and not any(unicodedata.category(c) == "Cc" for c in item),
+                    "Use nonempty, single-line checkpoint entries.")
+            item = unicodedata.normalize("NFC", item)
+            privacy.check(item)
+            result[key].append(item)
+    return result
+
+
+def checkpoint(reg, workspace, payload, revision, if_match=None, dry_run=False):
+    key = workspace.project
+    p = reg.projects[key]
+    require(p["state"] == "active", "Archived projects reject checkpoints.")
+    entries = normalize(payload, reg.privacy)
+    relative = f"handoffs/{key}.md"
+    path = below(reg.root, relative)
+    header = dict(schema=1, project=key, updated=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                  head=revision.head, dirty=revision.dirty, revision_mode=p["revision_mode"],
+                  access=workspace.access)
+    lines = ["+++", *(f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in header.items()), "+++"]
+    for label, items in entries.items():
+        lines.extend(["", "## " + label.title()])
+        lines.extend("- " + value for value in items)
+    text = "\n".join(lines) + "\n"
+    reg.privacy.check(text)
+    data = text.encode()
+    validate_size(data, reg.budgets)
+    with exclusive(below(reg.root, f"handoffs/.{key}.lock")):
+        if if_match is not None:
+            require(re.fullmatch("[0-9a-fA-F]{1,64}", if_match) and path.exists()
+                    and digest(read(path)).startswith(if_match.lower()), "Checkpoint conflict.")
+        if not dry_run:
+            atomic(path, data)
+    return dict(path=relative, sha256=digest(data), bytes=len(data), lines=len(lines),
+                head=revision.head, access=workspace.access, dry_run=dry_run)
+
+
+def clip(text, size):
+    return text.encode()[:max(0, size)].decode(errors="ignore")
+
+
+def context(reg, workspace, revision, resume=False, full=False):
+    key = workspace.project
+    data = reg.file(f"handoffs/{key}.md")
+    text = unicodedata.normalize("NFC", data.decode())
+    # Redact multiline credentials before interpreting any Markdown headings.
+    meta, fields = parse(reg.privacy.redact(text), key)
+    limit = reg.budgets["handoff_bytes" if full else "resume_bytes" if resume else "context_bytes"]
+    gate = "Gates:\n" + fields["gates"] + "\n" if fields["gates"] else ""
+    header = f"Project: {key} | {workspace.access} | {revision.error or revision.head[:12]}"
+    if revision.dirty:
+        header += " DIRTY"
+    if revision.head and meta.get("head") != revision.head:
+        header += " STALE"
+    header += "\n"
+    detail = "".join(f"{k.title()}:\n{fields[k]}\n" for k in ("status", "next", "verified") if fields[k])
+    if resume:
+        detail += f"Snapshot SHA-256: {digest(data)}\n"
+    # The final LF is part of the transport budget. Give gates first claim.
+    if len(gate.encode()) > limit:
+        warning = MARKER + "\n"
+        space = limit - len(warning) - 1
+        return warning + (clip(gate, space) + "\n" if space > 0 else "")
+    if len((header + gate).encode()) >= limit:
+        return gate or clip(header, limit - 1) + "\n"
+    result = header + gate + detail
+    if len(result.encode()) > limit:
+        result = clip(result, limit - 1) + "\n"
+    if resume:
+        # Only add an estimate if it does not displace required gates.
+        estimate = f"Estimated tokens: ~{(len(result.encode()) + 3) // 4}\n"
+        if len((estimate + header + gate).encode()) < limit:
+            result = estimate + clip(result, limit - len(estimate) - 1).rstrip("\n") + "\n"
+    return result

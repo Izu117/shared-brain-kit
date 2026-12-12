@@ -1,0 +1,12 @@
+# Keep this file local. Relative paths start at the Brain root.
+[adapters]
+claude = false
+codex = false
+antigravity = false
+cursor = false
+generic = true
+generic_path = "../local-skills"
+
+[[workspaces.Example]]
+path = "../example-workspace"
+access = "read-only"
