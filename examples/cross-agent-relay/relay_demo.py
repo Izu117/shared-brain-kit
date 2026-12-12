@@ -92,7 +92,7 @@ def relay(base):
 
 
 if __name__ == "__main__":
-    directory = Path(tempfile.gettempdir()) / ("relay-" + uuid.uuid4().hex)
+    directory = Path(tempfile.gettempdir()).resolve() / ("relay-" + uuid.uuid4().hex)
     directory.mkdir()
     try:
         relay(directory)
