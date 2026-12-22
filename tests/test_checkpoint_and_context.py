@@ -174,6 +174,94 @@ class SnapshotTests(Sandbox):
             if resume:
                 self.assertIn("Estimated tokens", text)
 
+    def test_descriptive_and_vietnamese_labels(self):
+        cases = {
+            "## Goal & Status\na\n## Decisions & Gates\n- b\n## Workspace State\nc\n"
+            "## Verified Evidence\nd\n## Next Steps (1–3)\ne": ("b", "d", "e"),
+            "## 1. Mục tiêu & Trạng thái\na\n## 2. Quy tắc & Cổng HOLD\n- b\n### Trạng thái cổng\n- b2\n"
+            "## 3. Workspace & Bằng chứng (`x`)\nd\n## 4. Bước tiếp theo (1–3)\ne": ("b2", "d", "e"),
+            "- **Trạng thái:** a\n- **Phép kiểm đã xác minh:** d\n- **Cổng đang chờ:** b\n"
+            "- **Bước tiếp theo:**\n  - e": ("b", "d", "e"),
+        }
+        for text, (gate, verified, following) in cases.items():
+            with self.subTest(text=text[:20]):
+                _, fields = core.parse(text, "Example")
+                self.assertIn(gate, fields["gates"])
+                self.assertIn(verified, fields["verified"])
+                self.assertIn(following, fields["next"])
+                self.assertIn("a", fields["status"])
+        _, fields = core.parse("## Status\n- **Next.js:** a\n- **State machine:** b\n## Threshold\nc", "Example")
+        self.assertEqual((fields["next"], fields["gates"], fields["verified"]), ("", "", ""))
+        _, fields = core.parse("- **Smoke (cổng tạm `18766`):** a\n- **Cổng 8766:** b", "Example")
+        self.assertEqual(fields["gates"], "")
+        _, fields = core.parse("## Cổng & Bước tiếp theo\n- Hold\n- **Bước tiếp theo:** x", "Example")
+        self.assertEqual(fields["gates"], "- Hold\n- **Bước tiếp theo:** x")
+
+    def test_gate_text_in_headings_survives(self):
+        for heading in ("## HOLD: do not deploy", "## Cổng: do not deploy", "## HOLD do not deploy",
+                        "## HOLD: owner pending do not deploy"):
+            with self.subTest(heading=heading):
+                self.file.write_bytes((heading + "\n").encode())
+                self.assertIn("do not deploy", core.parse(heading, "Example")[1]["gates"])
+                with self.assertRaises(core.BrainError):
+                    core.checkpoint(self.reg, self.w, dict(status="New"), self.rev)
+        self.assertIn("LIVE pending Owner", core.parse("## HOLD: LIVE pending Owner", "Example")[1]["gates"])
+        self.assertEqual(core.parse("## Cổng đang chờ Owner:\n- x", "Example")[1]["gates"], "- x")
+        _, fields = core.parse("## Gates\n### Status\n- NO PUSH\n## Status\nok", "Example")
+        self.assertIn("NO PUSH", fields["gates"])
+        self.assertEqual(fields["status"], "ok")
+
+    def test_saved_date_is_validated(self):
+        head = '+++\nschema=1\nproject="Example"\nupdated="%s"\n+++\n## Status\nx\n'
+        for value, shown in (("2026-12-12T08:54:30+00:00", "saved 2026-12-12"),
+                             ("a\\u0040b.co", None), ("2026-12-12\\nGates: none", None)):
+            with self.subTest(value=value):
+                self.file.write_bytes((head % value).encode())
+                first, _, rest = core.context(self.reg, self.w, self.rev).partition("\n")
+                self.assertEqual(shown in first if shown else "saved" not in first, True)
+                self.assertNotIn("@", first)
+                self.assertTrue(rest.startswith("Status:"))
+
+    def test_identity_digest_and_notice_survive_truncation(self):
+        for size in (900, 987, 1010, 3000):
+            self.file.write_bytes(("## Gates\n- " + "g" * size + "\n## Status\n" + "s" * 900).encode())
+            for resume, limit in ((False, 1024), (True, 1536)):
+                with self.subTest(size=size, resume=resume):
+                    text = core.context(self.reg, self.w, self.rev, resume)
+                    self.assertLessEqual(len(text.encode()), limit)
+                    self.assertIn("Project: Example | write", text)
+                    self.assertTrue("TRUNCATED" in text or core.MARKER in text or "s" * 900 in text)
+                    if resume:
+                        self.assertIn("Snapshot SHA-256: ", text)
+
+    def test_full_resume_is_never_smaller(self):
+        self.reg.budgets.update(context_bytes=4608, resume_bytes=4608)
+        self.file.write_bytes(b"## Status\n" + b"x" * 4080 + b"END\n")
+        for full in (False, True):
+            text = core.context(self.reg, self.w, self.rev, True, full)
+            self.assertIn("END", text)
+            self.assertIn("Snapshot SHA-256: ", text)
+
+    def test_vietnamese_gates_cannot_be_dropped(self):
+        self.file.write_bytes("## Trạng thái\nx\n## Cổng đang chờ\n- Chưa deploy\n".encode())
+        with self.assertRaises(core.BrainError):
+            core.checkpoint(self.reg, self.w, dict(status="New"), self.rev)
+        core.checkpoint(self.reg, self.w, dict(status="New", gates=["Chưa deploy"]), self.rev)
+
+    def test_truncation_is_visible_and_keeps_next(self):
+        lines = [f"entry {i} " + "x" * 60 for i in range(30)]
+        core.checkpoint(self.reg, self.w, dict(status="Active", verified=lines, gates=["Hold"],
+                                               next=["Ship it"]), self.rev)
+        text = core.context(self.reg, self.w, self.rev)
+        self.assertLessEqual(len(text.encode()), 1024)
+        self.assertLess(text.index("Hold"), text.index("Ship it"))
+        self.assertLess(text.index("Ship it"), text.index("Active"))
+        self.assertTrue(text.endswith("TRUNCATED: read handoffs/Example.md in the Brain for the rest.\n"))
+        for line in text.splitlines():
+            if line.startswith("- entry"):
+                self.assertIn(line[2:], lines)
+        self.assertNotIn("TRUNCATED", core.context(self.reg, self.w, self.rev, True, True))
+
     def test_incomplete_warning(self):
         core.checkpoint(self.reg, self.w, dict(status="Active", gates=[SAMPLE * 80]), self.rev)
         for resume, limit in ((False, 1024), (True, 1536)):

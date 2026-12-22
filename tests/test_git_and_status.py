@@ -6,6 +6,7 @@ import subprocess
 import time
 import unittest
 import zlib
+from pathlib import Path
 from unittest import mock
 
 from test_core_and_registry import Sandbox, core
@@ -122,6 +123,66 @@ class RepositoryTests(Sandbox):
         common = git_ops.metadata(linked) / "commondir"
         common.write_bytes((str(self.work / ".git") + "\n").encode())
         self.assertEqual(git_ops.inspect(linked).head, self.first)
+
+    def test_linked_worktree_inherits_project(self):
+        linked = self.base / "other"
+        self.git("worktree", "add", "--detach", str(linked), self.first)
+        (linked / "sub").mkdir()
+        for cwd in (linked, linked / "sub"):
+            ws = self.reg.select(cwd=cwd)
+            self.assertEqual((ws.project, ws.path, ws.access, ws.linked), ("Example", linked, "write", True))
+        self.assertIn(" WORKTREE", core.context(self.reg, ws, git_ops.inspect(linked)).partition("\n")[0])
+        self.assertFalse(self.ws.linked)
+        self.local.write_text(self.local.read_text().replace("write", "read-only"))
+        self.assertEqual(core.Registry(self.root).select(cwd=linked).access, "read-only")
+
+    def test_linked_access_fails_closed(self):
+        linked, peer = self.base / "other", self.base / "peer"
+        for path in (linked, peer):
+            self.git("worktree", "add", "--detach", str(path), self.first)
+        self.local.write_text(self.local.read_text() +
+                              '[[workspaces.Example]]\npath="../peer"\naccess="read-only"\n')
+        reg = core.Registry(self.root)
+        self.assertEqual(reg.select(cwd=linked).access, "read-only")
+        with mock.patch.object(Path, "cwd", return_value=linked):
+            self.assertEqual(reg.select("Example"), reg.select(cwd=linked))
+        real = core.common_dir
+
+        for broken, error in ((peer, PermissionError), (peer, FileNotFoundError), (linked, PermissionError)):
+            def denied(path):
+                if path == broken:
+                    raise error
+                return real(path)
+
+            with self.subTest(broken=broken.name, error=error.__name__), \
+                 mock.patch.object(core, "common_dir", side_effect=denied), \
+                 mock.patch.object(Path, "cwd", return_value=linked):
+                if broken == linked:
+                    for project in (None, "Example"):
+                        with self.assertRaisesRegex(core.BrainError, "metadata is unavailable"):
+                            reg.select(project)
+                else:
+                    self.assertEqual(reg.select().access, "read-only")
+
+    def test_linked_worktree_shared_by_two_projects(self):
+        linked, peer = self.base / "other", self.base / "peer"
+        for path in (linked, peer):
+            self.git("worktree", "add", "--detach", str(path), self.first)
+        core.add(self.root, "Peer", peer, "write", "head")
+        reg = core.Registry(self.root)
+        self.assertEqual(reg.select(cwd=peer).project, "Peer")
+        with self.assertRaises(core.AmbiguousWorkspaceError):
+            reg.select(cwd=linked)
+
+    def test_unlinked_checkout_gets_no_identity(self):
+        linked, copied, clone = (self.base / n for n in ("other", "copied", "clone"))
+        self.git("worktree", "add", "--detach", str(linked), self.first)
+        copied.mkdir()
+        shutil.copy(linked / ".git", copied / ".git")
+        (clone / ".git").mkdir(parents=True)
+        for cwd in (copied, clone, self.base):
+            with self.subTest(cwd=cwd.name), self.assertRaises(core.BrainError):
+                self.reg.select(cwd=cwd)
 
     def test_local_filter_disabled(self):
         for key in ("clean", "process"):

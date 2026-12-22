@@ -75,6 +75,23 @@ def trusted_root(path):
     return root
 
 
+def common_dir(checkout):
+    """Return a checkout's shared Git directory from metadata alone, or None."""
+    marker = below(checkout, ".git")
+    if marker.is_dir():
+        return trusted_root(marker)
+    line = read(marker).decode().strip()
+    require(line.startswith("gitdir: ") and "\n" not in line, "Invalid Git metadata.")
+    admin = trusted_root(checkout / line[8:])
+    # A copied or forged .git file must not inherit another project's identity.
+    back = read(below(admin, "gitdir")).decode().strip()
+    require(back and "\n" not in back and os.path.samefile(admin / back, marker),
+            "Worktree is not registered with its repository.")
+    shared = trusted_root(admin / read(below(admin, "commondir")).decode().strip())
+    require(admin.parent == below(shared, "worktrees"), "Invalid common directory.")
+    return shared
+
+
 def is_link(info):
     return stat.S_ISLNK(info.st_mode) or bool(
         getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
@@ -208,6 +225,7 @@ class Workspace:
     project: str
     path: Path | None
     access: str
+    linked: bool = False
 
 
 class Registry:
@@ -296,12 +314,47 @@ class Registry:
             if len(best) == 1:
                 return best.pop()
             raise AmbiguousWorkspaceError("Ambiguous workspace.")
+        linked = self.linked_worktree(candidates, current)
+        if linked:
+            return linked
         if project and len(candidates) == 1:
             w = candidates[0]
             return Workspace(project, trusted_root(w.path), w.access)
         if project and candidates:
             raise AmbiguousWorkspaceError("Select a specific workspace with --cwd.")
         raise BrainError("No matching workspace.")
+
+    def linked_worktree(self, candidates, current):
+        """Map an unregistered linked worktree to the project that owns its repository."""
+        try:
+            current = trusted_root(current)
+            checkout = next(p for p in (current, *current.parents) if (p / ".git").exists())
+            if not (checkout / ".git").is_file():
+                return None
+            below(checkout, current.relative_to(checkout))
+            shared = common_dir(checkout)
+        except (FileNotFoundError, StopIteration):
+            return None  # No repository here, or a submodule.
+        except (OSError, ValueError) as exc:
+            # Guessing here could hand out another checkout with more access.
+            raise BrainError("Linked worktree metadata is unavailable.") from exc
+        owners = []
+        unreadable = set()
+        for w in candidates:
+            try:
+                root = trusted_root(w.path)
+                # A readable folder without Git cannot own this worktree.
+                if os.path.lexists(root / ".git") and common_dir(root) == shared:
+                    owners.append(w)
+            except (OSError, ValueError):
+                unreadable.add(w.project)
+        if not owners:
+            return None
+        if len({w.project for w in owners}) > 1:
+            raise AmbiguousWorkspaceError("Ambiguous workspace.")
+        # Never grant more than the strictest registered checkout, or guess past an unreadable one.
+        access = "write" if owners[0].project not in unreadable and all(w.access == "write" for w in owners) else "read-only"
+        return Workspace(owners[0].project, checkout, access, True)
 
     def index(self):
         rows = ["<!-- GENERATED FROM brain.toml — DO NOT EDIT -->", "", "# Brain index", "",
@@ -390,6 +443,34 @@ HEADING = re.compile(
     r"(?i)^(?:#{1,6}\s*|[-*]\s+)?(?:\*\*)?(status|verified|(?:pending )?gates?|next(?: steps?)?)"
     r"(?:\*\*)?\s*(?:[:\-]\s*(?:\*\*)?\s*(.*))?$")
 
+LABEL = re.compile(r"(#{1,6})\s+(.+)|[-*]\s+\*\*(.{1,100}?)(?::\*\*|\*\*\s*:).*")
+# Ordered: a label naming gates and something else must stay with the gates.
+# In Vietnamese "cổng" is also a network port.
+WORDS = (("gates", r"cổng(?!\s+(?:tạm|`?\d))", "gates?|hold"),
+         ("status", "trạng thái|mục tiêu", "status|state"),
+         ("next", "(?:bước|việc) tiếp theo|kế tiếp", r"next(?: steps?)?(?!\.\w)"),
+         ("verified", "xác minh|đã kiểm|kiểm chứng|bằng chứng", "verified"))
+
+
+# A gate heading made only of these words is a label. Any other word may be the gate itself.
+LABEL_WORDS = frozenset("""active an and bàn cổng decisions đang chờ gate gates hold khóa khoá owner
+    pending quy tắc quyết định next steps step toàn tiếp theo bước việc và""".split())
+
+
+def labelled(line):
+    """Return (section, heading level) for a descriptive label, or (None, level)."""
+    match = LABEL.fullmatch(line)
+    if not match:
+        return None, 0
+    marks, heading, bullet = match.groups()
+    text = (heading or bullet).partition("(")[0]
+    # Bold bullets are ordinary prose in English, so only headings use those words.
+    for section, vietnamese, english in WORDS:
+        words = f"{vietnamese}|{english}" if heading else vietnamese
+        if re.search(rf"(?i)\b(?:{words})\b", text):
+            return section, len(marks or "")
+    return None, len(marks or "")
+
 
 def parse(text, project):
     text = unicodedata.normalize("NFC", text.replace("\r\n", "\n"))
@@ -402,19 +483,30 @@ def parse(text, project):
         text = body
     fields = {k: [] for k in SECTIONS}
     section = "status"
-    markdown_gates = False
+    markdown_gates = 0
     for line in text.splitlines():
         stripped = line.strip()
-        # Inside a Markdown gate list, only another heading can end the section.
-        match = HEADING.fullmatch(stripped) if not markdown_gates or stripped.startswith("#") else None
+        # Inside a Markdown gate list, only a heading of the same or higher level ends the section.
+        depth = len(stripped) - len(stripped.lstrip("#"))
+        nested = markdown_gates and not 0 < depth <= markdown_gates
+        match = None if nested else HEADING.fullmatch(stripped)
         if match:
             label, line = match.groups()
             section = next(k for k in SECTIONS if k.rstrip("s") in label.lower())
-            markdown_gates = section == "gates" and stripped.startswith("#")
+            markdown_gates = depth if section == "gates" else 0
             if not line:
                 continue
         elif line == "# " + project:
             continue
+        elif line == stripped and not nested:
+            label, level = labelled(line)
+            if label:
+                section = label
+                markdown_gates = level if section == "gates" else 0
+                title, _, content = line.partition(":")
+                words = re.findall(r"[^\W\d_]+", title.lower())
+                if markdown_gates and not content.strip() and "(" not in line and LABEL_WORDS.issuperset(words):
+                    continue
         if line.strip():
             fields[section].append(line)
     return meta, {k: "\n".join(v) for k, v in fields.items()}
@@ -482,36 +574,65 @@ def clip(text, size):
     return text.encode()[:max(0, size)].decode(errors="ignore")
 
 
+def clip_lines(text, size):
+    """Cut at a line boundary. Keep a partial line if only a section label would remain."""
+    if len(text.encode()) <= size:
+        return text
+    cut = clip(text, size - 1)
+    head, _, _ = cut.rpartition("\n")
+    return (head if "\n" in head else cut) + "\n"
+
+
+def saved_date(value):
+    """Only a parsed date may reach the header. The raw field is untrusted text."""
+    try:
+        return datetime.fromisoformat(str(value)).date().isoformat()
+    except ValueError:
+        return ""
+
+
 def context(reg, workspace, revision, resume=False, full=False):
     key = workspace.project
     data = reg.file(f"handoffs/{key}.md")
     text = unicodedata.normalize("NFC", data.decode())
     # Redact multiline credentials before interpreting any Markdown headings.
     meta, fields = parse(reg.privacy.redact(text), key)
-    limit = reg.budgets["handoff_bytes" if full else "resume_bytes" if resume else "context_bytes"]
+    limit = reg.budgets["resume_bytes" if resume else "context_bytes"]
+    if full:
+        limit = max(limit, reg.budgets["handoff_bytes"])
     gate = "Gates:\n" + fields["gates"] + "\n" if fields["gates"] else ""
     header = f"Project: {key} | {workspace.access} | {revision.error or revision.head[:12]}"
+    if workspace.linked:
+        header += " WORKTREE"
     if revision.dirty:
         header += " DIRTY"
     if revision.head and meta.get("head") != revision.head:
-        header += " STALE"
-    header += "\n"
-    detail = "".join(f"{k.title()}:\n{fields[k]}\n" for k in ("status", "next", "verified") if fields[k])
+        header += " STALE" if meta.get("head") else " UNVERSIONED"
+    saved = saved_date(meta.get("updated"))
+    header += f" | saved {saved}\n" if saved else "\n"
     if resume:
-        detail += f"Snapshot SHA-256: {digest(data)}\n"
-    # The final LF is part of the transport budget. Give gates first claim.
-    if len(gate.encode()) > limit:
-        warning = MARKER + "\n"
-        space = limit - len(warning) - 1
-        return warning + (clip(gate, space) + "\n" if space > 0 else "")
-    if len((header + gate).encode()) >= limit:
-        return gate or clip(header, limit - 1) + "\n"
+        header += f"Snapshot SHA-256: {digest(data)}\n"
+    detail = "".join(f"{k.title()}:\n{fields[k]}\n" for k in ("next", "status", "verified") if fields[k])
+    warning = MARKER + "\n"
+    if len((header + warning).encode()) >= limit:
+        header = ""  # A tiny custom budget still has to show the gate warning.
+    # The final LF is part of the transport budget. Give identity and gates first claim.
+    short = "TRUNCATED\n"
+    if len((header + gate + (short if detail else "")).encode()) > limit:
+        space = limit - len((header + warning).encode()) - 1
+        return header + warning + (clip(gate, space) + "\n" if space > 0 else "")
     result = header + gate + detail
     if len(result.encode()) > limit:
-        result = clip(result, limit - 1) + "\n"
+        notice = f"TRUNCATED: read handoffs/{key}.md in the Brain for the rest.\n"
+        # A resume pack adds its estimate afterwards, so leave room for that line.
+        space = limit - len((header + gate + notice).encode()) - (25 if resume else 0)
+        if space < 0:
+            # Complete gates matter more than the pointer, which then shrinks to one word.
+            notice, space = short, limit - len((header + gate + short).encode())
+        result = header + gate + (clip_lines(detail, space) if space > 16 else "") + notice
     if resume:
-        # Only add an estimate if it does not displace required gates.
+        # Only add an estimate if it does not displace anything.
         estimate = f"Estimated tokens: ~{(len(result.encode()) + 3) // 4}\n"
-        if len((estimate + header + gate).encode()) < limit:
-            result = estimate + clip(result, limit - len(estimate) - 1).rstrip("\n") + "\n"
+        if len((estimate + result).encode()) <= limit:
+            result = estimate + result
     return result

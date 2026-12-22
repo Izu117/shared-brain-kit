@@ -209,6 +209,9 @@ class PrivacyTests(unittest.TestCase):
                           and not d.startswith(".brain-test-")]
             for name in files:
                 path = Path(directory) / name
+                # A linked worktree keeps a local pointer file here, never published.
+                if path == KIT / ".git":
+                    continue
                 if path.relative_to(KIT).as_posix() in {
                     "assets/demo.gif", "assets/demo.mp4", "assets/social-preview.png",
                 }:
