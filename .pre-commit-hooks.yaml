@@ -1,0 +1,12 @@
+- id: brain-check
+  name: brain check
+  entry: brain check
+  language: python
+  files: '(^|/)((handoffs|projects)/[^/]+\.md|brain\.toml|BRAIN_INDEX\.md)$'
+  minimum_pre_commit_version: '2.9.0'
+- id: brain-gate-guard
+  name: brain gate guard
+  entry: brain check --kind handoff --against-head
+  language: python
+  files: '(^|/)handoffs/[^/]+\.md$'
+  minimum_pre_commit_version: '2.9.0'

@@ -2,12 +2,14 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import uuid
 from pathlib import Path
 
+from .diagnostics import IssueCode
 from .core import (AGENTS, ASSETS, BrainError, atomic, below, exclusive, identifier,
                    is_link, local_path, read, require, trusted_root)
 
@@ -17,20 +19,20 @@ MANIFEST = ".shared-brain-manifest.json"
 def fingerprint(root):
     """Include directory structure, file names and contents. Never follow inner links."""
     h = hashlib.sha256()
-    require(below(root, "SKILL.md").is_file(), "Missing SKILL.md.")
+    require(below(root, "SKILL.md").is_file(), "Missing SKILL.md.", IssueCode.MISSING)
 
     def visit(folder):
         for child in sorted(folder.iterdir(), key=lambda p: p.name):
             info = child.lstat()
-            require(not is_link(info), "Linked skill content.")
+            require(not is_link(info), "Linked skill content.", IssueCode.PATH_SAFETY)
             h.update(child.relative_to(root).as_posix().encode() + b"\0")
             if stat.S_ISDIR(info.st_mode):
                 h.update(b"D")
                 visit(child)
             else:
-                require(stat.S_ISREG(info.st_mode), "Unsupported skill content.")
+                require(stat.S_ISREG(info.st_mode), "Unsupported skill content.", IssueCode.PATH_SAFETY)
                 with child.open("rb") as stream:
-                    require(os.path.samestat(info, os.fstat(stream.fileno())), "Source changed.")
+                    require(os.path.samestat(info, os.fstat(stream.fileno())), "Source changed.", IssueCode.PATH_SAFETY)
                     h.update(b"F" + hashlib.file_digest(stream, "sha256").digest())
     visit(root)
     return h.hexdigest()
@@ -39,12 +41,12 @@ def fingerprint(root):
 def make_link(source, dest):
     if os.name == "nt":
         require(not any(c in str(source) + str(dest) for c in '%!&|<>^"\r\n()'),
-                "Use copy for shell-sensitive paths.")
+                "Use copy for shell-sensitive paths.", IssueCode.PATH_SAFETY)
         subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(dest), str(source)],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=True)
     else:
         dest.symlink_to(source, target_is_directory=True)
-    require(dest.resolve(strict=True) == source, "Link verification failed.")
+    require(dest.resolve(strict=True) == source, "Link verification failed.", IssueCode.IO)
 
 
 def discard(path):
@@ -70,30 +72,37 @@ def stage(source, dest, mode, expected):
             mode = "copy"
     if mode == "copy":
         shutil.copytree(source, dest, symlinks=True)
-    require(fingerprint(dest) == expected, "Staged skill verification failed.")
+    require(fingerprint(dest) == expected, "Staged skill verification failed.", IssueCode.IO)
     return mode
+
+
+def validate_entry(entry):
+    require(isinstance(entry, dict) and entry.get("mode") in ("link", "copy")
+            and isinstance(entry.get("sha256"), str)
+            and re.fullmatch(r"[0-9a-fA-F]{64}", entry["sha256"]), "Ownership mismatch.")
 
 
 def plan(source, dest, mode, manifest, adopt, force):
     expected = fingerprint(source)
+    if dest.name in manifest:
+        validate_entry(manifest[dest.name])
     if not os.path.lexists(dest):
         return "install", expected
     entry = manifest.get(dest.name)
     linked = is_link(dest.lstat())
     if entry is None:
         require(adopt and not linked and dest.is_dir() and fingerprint(dest) == expected,
-                "Unmanaged destination. Adoption requires an identical directory.")
+                "Unmanaged destination. Adoption requires an identical directory.", IssueCode.CONFLICT)
         return "adopt", expected
-    require(isinstance(entry, dict) and entry.get("mode") == ("link" if linked else "copy")
-            and isinstance(entry.get("sha256"), str) and len(entry["sha256"]) == 64,
+    require(entry["mode"] == ("link" if linked else "copy"),
             "Ownership mismatch.")
     if linked:
-        require(dest.resolve(strict=True) == source, "Link target changed.")
+        require(dest.resolve(strict=True) == source, "Link target changed.", IssueCode.PATH_SAFETY)
         return ("unchanged" if mode != "copy" else "replace"), expected
     require(dest.is_dir(), "Ownership mismatch.")
     actual = fingerprint(dest)
-    if actual != entry["sha256"]:
-        require(force, "Managed skill has local edits. Use --force to retain a backup.")
+    if actual != entry["sha256"].lower():
+        require(force, "Managed skill has local edits. Use --force to retain a backup.", IssueCode.CONFLICT)
         return "backup", expected
     if actual == expected and mode != "link":
         return "unchanged", expected
@@ -103,8 +112,13 @@ def plan(source, dest, mode, manifest, adopt, force):
 def apply_root(source, root, selected, mode, apply, adopt, force):
     manifest_path = below(root, MANIFEST)
     original = read(manifest_path) if manifest_path.exists() else None
-    manifest = json.loads(original) if original is not None else {}
+    try:
+        manifest = json.loads(original) if original is not None else {}
+    except (ValueError, RecursionError):
+        raise BrainError("Invalid ownership manifest.", IssueCode.PARSE) from None
     require(isinstance(manifest, dict), "Invalid ownership manifest.")
+    for entry in manifest.values():
+        validate_entry(entry)
     plans = {}
     for name in selected:
         src = below(source, name)
@@ -116,26 +130,30 @@ def apply_root(source, root, selected, mode, apply, adopt, force):
     temp.mkdir(mode=0o777 if os.name == "nt" else 0o700)
     installed, saved = [], {}
     publishing = False
+    recovering = False
     try:
         for name, (action, expected) in plans.items():
             src, dest, staged = source / name, root / name, temp / name
             if action in ("adopt", "unchanged"):
+                require(plan(src, dest, mode, manifest, adopt, force) == (action, expected),
+                        "Destination or source changed.", IssueCode.CONFLICT)
                 actual_mode = "link" if is_link(dest.lstat()) else "copy"
             else:
                 actual_mode = stage(src, staged, mode, expected)
                 require(plan(src, dest, mode, manifest, adopt, force) == (action, expected),
-                        "Destination or source changed.")
+                        "Destination or source changed.", IssueCode.CONFLICT)
                 if action != "install":
                     old = temp / ("old-" + name) if action != "backup" else root / (temp.name + "-" + name)
                     dest.rename(old)
                     saved[dest] = old
                 staged.rename(dest)
                 installed.append(dest)
-            require(fingerprint(dest) == expected, "Published skill verification failed.")
+            require(fingerprint(dest) == expected, "Published skill verification failed.", IssueCode.IO)
             manifest[name] = dict(mode=actual_mode, sha256=expected)
         publishing = True
         atomic(manifest_path, (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
     except BaseException:
+        recovering = True
         for dest in reversed(installed):
             discard(dest)
         for dest, backup in saved.items():
@@ -145,10 +163,11 @@ def apply_root(source, root, selected, mode, apply, adopt, force):
                 manifest_path.unlink(missing_ok=True)
             elif not manifest_path.exists() or read(manifest_path) != original:
                 atomic(manifest_path, original)
+        recovering = False
         raise
     finally:
         # Preserve a recovery directory if restoring an original failed.
-        if not any(os.path.lexists(p) and not os.path.lexists(d) for d, p in saved.items()):
+        if not recovering:
             for child in temp.iterdir():
                 discard(child)
             temp.rmdir()
@@ -174,7 +193,7 @@ def sync(reg, profiles=(), skills_dir=None, targets=(), apply=False, adopt=False
             mode = "copy"
         dest = Path(path).expanduser().resolve()
         require(not dest.is_relative_to(source) and not source.is_relative_to(dest),
-                "Source and destination overlap.")
+                "Source and destination overlap.", IssueCode.PATH_SAFETY)
         if apply:
             dest.mkdir(parents=True, exist_ok=True)
             dest = trusted_root(dest)

@@ -87,6 +87,22 @@ class SyncTests(Sandbox):
             self.install(apply=True)
         self.assertEqual((self.dest / "resume/SKILL.md").read_bytes(), b"resume")
 
+    def test_failed_discard_preserves_recovery(self):
+        self.install(apply=True)
+        (self.source / "resume/SKILL.md").write_bytes(b"changed")
+        with mock.patch.object(sync, "atomic", side_effect=OSError), \
+             mock.patch.object(sync, "discard", side_effect=OSError), self.assertRaises(OSError):
+            self.install(apply=True)
+        saved = next(self.dest.glob(".brain-stage-*/old-resume/SKILL.md"))
+        self.assertEqual(saved.read_bytes(), b"resume")
+
+    def test_non_hex_manifest_rejected_before_install(self):
+        self.dest.mkdir()
+        self.manifest.write_text(json.dumps({"resume": dict(mode="copy", sha256="g" * 64)}))
+        with self.assertRaises(core.BrainError):
+            self.install(apply=True)
+        self.assertFalse((self.dest / "resume").exists())
+
     def test_native_link_then_copy(self):
         self.install("link", apply=True)
         link = self.dest / "resume"

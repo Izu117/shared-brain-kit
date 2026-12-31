@@ -26,9 +26,9 @@ removes both. It never launches an agent or edits host configuration.
 | Measured output | UTF-8 bytes / cap | Gate |
 | --- | ---: | --- |
 | Claude context | 89 / 1,024 | Before first checkpoint |
-| Codex context | 158 / 1,024 | Preserved |
-| Antigravity context | 203 / 1,024 | Preserved |
-| Resume | 308 / 1,536 | Preserved |
+| Codex context | 177 / 1,024 | Preserved |
+| Antigravity context | 222 / 1,024 | Preserved |
+| Resume | 327 / 1,536 | Preserved |
 | Handoff (21 / 60 lines) | 322 / 4,096 | Preserved |
 
 Context budgets count snapshot text, excluding JSON and the warning.

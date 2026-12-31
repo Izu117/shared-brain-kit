@@ -86,6 +86,23 @@ class RepositoryTests(Sandbox):
         self.git("update-ref", "refs/heads/main", oid)
         return oid
 
+    def test_head_gate_guard(self):
+        from shared_brain import diagnostics
+        name = "handoffs/Example.md"
+        self.snapshot(name, b"## Gates\n- first\n- second\n", self.first)
+        path = self.work / name
+
+        def check():
+            return diagnostics.check(str(path), "auto", against_head=True)
+
+        path.write_bytes(b"## Gates\n- first\n")
+        self.assertEqual([i.code for i in check()], ["GATE_LOSS"])
+        path.write_bytes(b"## Gates\n- second\n- first\n- added\n")
+        self.assertEqual(check(), [])
+        path = path.with_name("New.md")
+        path.write_bytes(b"new")
+        self.assertEqual(check(), [])
+
     def test_ready_dirty_stale(self):
         self.assertEqual(git_ops.status(self.reg, "Example", self.ws), "READY")
         (self.work / "notes").write_bytes(b"changed\n")

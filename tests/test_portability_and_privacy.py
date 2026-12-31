@@ -132,11 +132,16 @@ class PortableTests(Sandbox):
     def test_package_and_matrix(self):
         project = tomllib.loads((KIT / "pyproject.toml").read_text(encoding="utf8"))["project"]
         self.assertEqual(project["scripts"]["brain"], "shared_brain.cli:main")
-        self.assertEqual(project["version"], "0.2.0")
-        self.assertEqual(__version__, project["version"])
+        self.assertEqual(project["dynamic"], ["version"])
+        metadata = tomllib.loads((KIT / "pyproject.toml").read_text(encoding="utf8"))
+        self.assertEqual(metadata["tool"]["setuptools"]["dynamic"]["version"]["attr"],
+                         "shared_brain.__version__")
+        self.assertEqual(self.command("--version").strip(), __version__)
+        self.assertEqual(project["scripts"]["shared-brain-kit"], project["scripts"]["brain"])
+        self.assertEqual(project["license-files"], ["LICENSE"])
         self.assertEqual(project["requires-python"], ">=3.11")
         self.assertEqual(project["dependencies"], [])
-        self.assertEqual(project["license"]["text"], "MIT")
+        self.assertEqual(project["license"], "MIT")
         workflow = (KIT / ".github/workflows/test.yml").read_text(encoding="utf8")
         for item in ("windows-latest", "ubuntu-latest", "macos-latest", "3.11", "3.12",
                      "actions/checkout@v5", "actions/setup-python@v6",
@@ -144,7 +149,7 @@ class PortableTests(Sandbox):
                      "examples/cross-agent-relay/relay_demo.py", "pip install .",
                      "venv.create(env, with_pip=True)", '"pip", "install", "."',
                      "Scripts/brain.exe", "bin/brain", '[brain, "--root"', "cwd=work",
-                     'run("--version").strip() == "0.2.0"', 'gate in run("context")',
+                     'run("--version").strip() ==', 'gate in run("context")',
                      "Estimated tokens", "Snapshot SHA-256", 'run("status", "--no-color")',
                      '("claude", "codex", "antigravity")', 'run("doctor", "--agent", agent, "--json")',
                      'checks["adapter " + agent] == "hook-verified"'):
@@ -187,13 +192,16 @@ class PrivacyTests(unittest.TestCase):
 
     def test_sensitive_families(self):
         detector = core.Privacy()
-        values = [prefix + "Z" * 32 for prefix in (
+        values = [prefix + "Z" * (36 if prefix == "npm_" else 32) for prefix in (
             "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-",
-            "npm_", "AIza", "AKIA", "ASIA", "xoxb-", "sk_live_", "rk_live_", "whsec_", "pypi-")]
+            "npm_", "AIza", "xoxb-", "sk_live_", "rk_live_", "whsec_", "pypi-AgE")]
+        values.extend(prefix + "Z" * 16 for prefix in ("AKIA", "ASIA"))
+        for safe in ("gh-action-pypi-publish", "ASIA-Pacific"):
+            self.assertFalse(detector.sensitive(safe))
         values.extend(key + ' = "synthetic value"' for key in (
             "password", "passwd", "pwd", "passphrase", "api_key", "client_secret", "access_token",
             "refresh_token", "auth_token", "authorization", "secret_access_key"))
-        values.extend(["Bearer" + " synthetic", "Basic" + " synthetic", "eyJ" + "abc.def.xyz",
+        values.extend(["Bearer" + " synthetic1", "Basic" + " synthetic1", "eyJ" + "abc.def.xyz",
                        "https://" + "name:example" + "@host.invalid", "synthetic" + "@example.invalid",
                        "synthetic" + "%40example.invalid", "-----BEGIN " + "PRIVATE KEY-----\nvalue",
                        "/" + "home/example/work", "Z" + ":\\example\\work"])
@@ -204,27 +212,27 @@ class PrivacyTests(unittest.TestCase):
 
     def test_scan_public_tree(self):
         visited = set()
-        for directory, folders, files in os.walk(KIT):
-            folders[:] = [d for d in folders if d not in {".git", "__pycache__", ".venv"}
-                          and not d.startswith(".brain-test-")]
-            for name in files:
-                path = Path(directory) / name
-                # A linked worktree keeps a local pointer file here, never published.
-                if path == KIT / ".git":
-                    continue
-                if path.relative_to(KIT).as_posix() in {
-                    "assets/demo.gif", "assets/demo.mp4", "assets/social-preview.png",
-                }:
-                    # Scan printable metadata without mistaking random compressed
-                    # bytes for three-character drive prefixes.
-                    data = path.read_bytes().decode("utf8", errors="replace")
-                    text = "\n".join(re.findall(r"[^\x00-\x1f\x7f\ufffd]{6,}", data))
-                else:
-                    text = path.read_text(encoding="utf8")
-                self.assertFalse(self.machine.search(text), path.relative_to(KIT))
-                self.assertNotIn(str(KIT), text)
-                self.assertNotIn(str(Path.home()), text)
-                self.assertNotEqual(name, "workspaces.local.toml")
-                visited.add(path.relative_to(KIT))
+        files = subprocess.check_output(
+            ["git", "ls-files", "-z"], cwd=KIT)
+        for filename in files.decode().split("\0"):
+            if not filename:
+                continue
+            path = KIT / filename
+            name = path.name
+            if path.relative_to(KIT).as_posix() in {
+                "assets/demo.gif", "assets/demo.mp4", "assets/social-preview.png",
+                "assets/favicon.ico",
+            }:
+                # Scan printable metadata without mistaking random compressed
+                # bytes for three-character drive prefixes.
+                data = path.read_bytes().decode("utf8", errors="replace")
+                text = "\n".join(re.findall(r"[^\x00-\x1f\x7f\ufffd]{6,}", data))
+            else:
+                text = path.read_text(encoding="utf8")
+            self.assertFalse(self.machine.search(text), path.relative_to(KIT))
+            self.assertNotIn(str(KIT), text)
+            self.assertNotIn(str(Path.home()), text)
+            self.assertNotEqual(name, "workspaces.local.toml")
+            visited.add(path.relative_to(KIT))
         self.assertIn(Path("README.md"), visited)
         self.assertGreaterEqual(len(visited), 28)

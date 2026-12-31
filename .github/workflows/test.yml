@@ -3,12 +3,24 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  hook-manifest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install pre-commit
+      - run: pre-commit validate-manifest .pre-commit-hooks.yaml
+
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
-        python: ["3.11", "3.12"]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -19,24 +31,46 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -I -B -X utf8 -m unittest discover -s tests -p "test_*.py" -v
       - run: python -I -B -X utf8 brain.py --root examples/demo-brain verify
+      - run: python -I -B -X utf8 brain.py --root examples/demo-brain verify --json
+      - run: python -I -B -X utf8 brain.py --root examples/demo-brain check --json examples/demo-brain/brain.toml examples/demo-brain/handoffs/Example.md examples/demo-brain/projects/Example.md
+      - run: python -I -B -X utf8 brain.py --root examples/demo-brain status --no-color
+      - run: python -I -B -X utf8 brain.py --root examples/demo-brain doctor
+      - run: python -I -B -X utf8 brain.py --root examples/demo-brain resume --project Example
       - run: python -I -B -X utf8 examples/cross-agent-relay/relay_demo.py
-      - name: Install with pip install . and smoke-test installed brain
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install build
+          python -m build
+      - name: Install with pip install . and the built wheel, then smoke-test
         shell: python -I -B -X utf8 {0}
         run: |
           import json
           import os
           import subprocess
+          import tarfile
           import tempfile
           import venv
           from pathlib import Path
 
+          wheel, = Path("dist").resolve().glob("*.whl")
+          sdist, = Path("dist").glob("*.tar.gz")
+
           with tempfile.TemporaryDirectory() as temp:
               base = Path(temp).resolve()
+              with tarfile.open(sdist) as archive:
+                  archive.extractall(base / "source", filter="data")
+              source, = (base / "source").iterdir()
+              for name in ("brain.py", "examples/cross-agent-relay/relay_demo.py",
+                           "tests/test_check_and_diagnostics.py"):
+                  assert (source / name).is_file(), name
+
               env = base / "venv"
               venv.create(env, with_pip=True)
               python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
               brain = env / ("Scripts/brain.exe" if os.name == "nt" else "bin/brain")
+              alias = brain.with_name(brain.name.replace("brain", "shared-brain-kit"))
               subprocess.run([python, "-m", "pip", "install", "."], check=True)
+              subprocess.run([python, "-m", "pip", "install", "--force-reinstall", wheel], check=True)
               work = base / "workspace"
               work.mkdir()
 
@@ -45,7 +79,24 @@ jobs:
                       [brain, "--root", base / "state", *args], cwd=work,
                       encoding="utf-8", timeout=30)
 
-              assert run("--version").strip() == "0.2.0"
+              metadata_check = """
+          from importlib import metadata, resources
+          import shared_brain
+          name = "shared-brain-kit"
+          assert metadata.version(name) == shared_brain.__version__
+          assert (metadata.requires(name) or []) == []  # dependencies == []
+          assert metadata.metadata(name)["License-Expression"] == "MIT"
+          assert metadata.metadata(name).get_all("License-File") == ["LICENSE"]
+          package = resources.files("shared_brain")
+          for path in ("skills/resume/SKILL.md", "skills/compact-all/SKILL.md",
+                       "templates/brain.toml", "templates/handoff.md", "templates/project.md",
+                       "templates/workspaces.local.toml.example"):
+              assert package.joinpath(path).is_file(), path
+          print(shared_brain.__version__)
+          """
+              version = subprocess.check_output(
+                  [python, "-I", "-c", metadata_check], cwd=work, encoding="utf-8").strip()
+              assert run("--version").strip() == version
               run("init")
               run("add", "Smoke", "--path", work)
               gate = "Review required"
@@ -55,9 +106,32 @@ jobs:
               pack = run("resume")
               assert "Estimated tokens" in pack and "Snapshot SHA-256" in pack
               assert "Smoke" in run("status", "--no-color")
+              report = json.loads(run("check", "--json", base / "state/handoffs/Smoke.md"))
+              assert report["ok"] and report["summary"] == {"files": 1, "errors": 0}, report
               assert "Verification passed" in run("verify")
               for agent in ("claude", "codex", "antigravity"):
                   checks = json.loads(run("doctor", "--agent", agent, "--json"))
                   assert checks["adapter " + agent] == "hook-verified", checks
                   print(agent, checks["adapter " + agent])
-              print("brain 0.2.0 installed CLI smoke passed")
+
+              skills = base / "skills"
+              run("sync", "--target", f"generic:copy:{skills}", "--apply")
+              for skill in ("resume", "compact-all"):
+                  assert (skills / skill / "SKILL.md").is_file(), skill
+
+              meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                      "io.modelcontextprotocol/clientCapabilities": {}}
+              requests = "".join(
+                  json.dumps({"jsonrpc": "2.0", "id": number, "method": method,
+                              "params": {"_meta": meta}}) + "\n"
+                  for number, method in enumerate(("server/discover", "tools/list"), 1))
+              for command in (brain, alias):
+                  output = subprocess.check_output(
+                      [command, "mcp", "--root", base / "state"], cwd=work,
+                      input=requests, encoding="utf-8", timeout=30)
+                  discover, listing = [json.loads(line)["result"] for line in output.splitlines()]
+                  assert "2026-07-28" in discover["supportedVersions"], discover
+                  names = [tool["name"] for tool in listing["tools"]]
+                  assert "brain_resume" in names and "brain_checkpoint" not in names, names
+                  print(command.name, "MCP exchange passed")
+              print("brain", version, "installed CLI smoke passed")

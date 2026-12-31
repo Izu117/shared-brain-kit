@@ -1,0 +1,6 @@
+include LICENSE README.md CHANGELOG.md brain.py .pre-commit-hooks.yaml
+recursive-include examples *
+recursive-include assets *
+recursive-include skills *
+recursive-include templates *
+recursive-include tests *.py

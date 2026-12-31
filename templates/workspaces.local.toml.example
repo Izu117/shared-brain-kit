@@ -1,12 +1,13 @@
-# Keep this file local. Relative paths start at the Brain root.
-[adapters]
-claude = false
-codex = false
-antigravity = false
-cursor = false
-generic = true
-generic_path = "../local-skills"
+# Copy to workspaces.local.toml and keep that file local.
+# Relative paths start at the Brain root. Uncomment only what you use.
 
-[[workspaces.Example]]
-path = "../example-workspace"
-access = "read-only"
+# Map a registered project ID to a directory that exists on this machine.
+# [[workspaces.Example]]
+# path = "../example-workspace"
+# access = "read-only"
+
+# Adapters are checked by `brain doctor`. Unlisted adapters need no entry.
+# generic_path must be an existing directory.
+# [adapters]
+# generic = true
+# generic_path = "../local-skills"
